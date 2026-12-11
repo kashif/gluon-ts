@@ -36,27 +36,35 @@ Instead of modeling only $p(Y_t \mid C_{\le t})$, `CausalDAGModel` models the **
 $$p(X_t \mid X_{<t}, \text{cov}_{\le t}) = \prod_{j \in \pi} p_j\!\left(X_{t,j} \,\middle|\, h_{t,j}(X_{<t}, \text{cov}_{\le t}),\; X_{t,\mathrm{Pa}_G(j)}\right)$$
 
 ```
-           X_{t,0} (e.g. Demand: NormalOutput)
-             ▲       │         │
-       log-p/sample  │         │
-             │       ▼         │
-        ┌────────┐  ┌──────────┼───────────┐
-        │ head 0 │  │          ▼           ▼
-        └────────┘  │    X_{t,1} (Price) ──▶ X_{t,2} (Sales)
-             ▲      │      ▲  (GammaOutput)    ▲ (StudentT / NegBin)
-             │      │   sample / do(C=c)       │
-             │      │      │                   │
-             │      │ ┌────────┐          ┌────────┐
-             │      └▶│ head 1 │          │ head 2 │
-             │        └────────┘          └────────┘
-             │             ▲                   ▲
-             └─────────────┴─────────┬─────────┘
-                                     │ h_t
-                      ┌──────────────────────────────┐
-           h_{<t} ───▶│ Causal Transformer (RoPE+KV) │───▶ h_{t+1}
-                      └──────────────────────────────┘
-                                     ▲
-                      [X_{t-lags}, time_feat_t, static_feat]
+                 ┌─────────────────────────────────────────────────────────────┐
+                 │  Per-Node Structural Heads  (topological order j ∈ π)       │
+                 │  Each head:  [h_{t,j}, X_{t,Pa(j)}] ─▶ MLP + Parent Skip    │
+                 │                       ─▶ DistributionOutput_j (params_j)    │
+                 │                                                             │
+                 │   X_{t,0} (e.g. Demand: NormalOutput)                       │
+                 │      ▲          │                 │                         │
+                 │      │   parent │                 │ parent                  │
+                 │   head 0        ▼                 ▼                         │
+                 │      ▲     X_{t,1} (Price) ──▶ X_{t,2} (Sales)              │
+                 │      │      ▲  (Gamma)          ▲  (StudentT / NegBin)      │
+                 │      │      │                   │                           │
+                 │      │   head 1              head 2                         │
+                 │      │      ▲                   ▲                           │
+                 │      │      │  Inference modes: │                           │
+                 │      │      │   • Level 1: sample ~ p_j(· | h, Pa)          │
+                 │      │      │   • Level 2: do(X_{t,j} = v) clamps node j    │
+                 │      │      │   • Level 3: abduct u = F(X^obs), predict     │
+                 │      │      │              via F^{-1}(u) under do()         │
+                 └──────┴──────┴─────────┬─────────┴───────────────────────────┘
+                                         │ h_{t,j}  (shared or per-node masked
+                                         │           when lag_edges is set)
+                       ┌───────────────────────────────────────┐
+       KV Cache ◀─────▶│    CausalTransformer  (Pre-Norm)      │
+     (autoregressive)  │   Causal Self-Attention + RoPE + FFN  │
+                       └───────────────────────────────────────┘
+                                         ▲
+                [scaled lags X_{t-L}, log_loc, log_scale, time_feat, static_feat]
+                (per-node masked with _lag_mask + node one-hot if lag_edges set)
 ```
 
 ### Training (Parallel Teacher Forcing)
@@ -85,8 +93,10 @@ At each forecast step $k = 0, \dots, H-1$, the model steps the causal transforme
 ## Quickstart
 
 ```python
+from gluonts.dataset.split import split
+from gluonts.ev.metrics import MAE, MeanWeightedSumQuantileLoss
+from gluonts.model.evaluation import evaluate_forecasts
 from gluonts.torch.distributions import (
-    BernoulliOutput,
     GammaOutput,
     NormalOutput,
     StudentTOutput,
@@ -98,7 +108,11 @@ from gluonts.torch.model.causal_dag import (
     do,
 )
 
-# 1. Define the temporal causal DAG (contemporaneous + optional lagged edges)
+# 1. Split a standard multivariate GluonTS dataset (target shape: (K, T))
+train_ds, test_template = split(dataset, offset=-12)
+test_data = test_template.generate_instances(prediction_length=12)
+
+# 2. Define the temporal causal DAG (contemporaneous + optional lagged edges)
 dag = CausalDAG.from_edges(
     edges=[("demand", "price"), ("demand", "sales"), ("price", "sales")],
     node_names=["demand", "price", "sales"],
@@ -111,7 +125,7 @@ dag = CausalDAG.from_edges(
     ],
 )
 
-# 2. Configure per-node distribution heads and scaling
+# 3. Configure per-node distribution heads and scaling
 estimator = CausalDAGEstimator(
     freq="1h",
     prediction_length=12,
@@ -128,26 +142,32 @@ estimator = CausalDAGEstimator(
     scaling={"demand": "std", "price": "mean", "sales": "mean"},
 )
 
-# 3. Train on standard multivariate GluonTS dataset (target shape: (K, T))
-predictor = estimator.train(train_dataset)
+# 4. Train
+predictor = estimator.train(train_ds)
 
-# 4. Level 1 — Standard observational forecast (works with make_evaluation_predictions & MultivariateEvaluator)
-obs_forecasts = list(predictor.predict(test_dataset))
+# 5. Level 1 — Standard observational forecast & evaluation
+obs_forecasts = list(predictor.predict(test_data.input))
+metrics_df = evaluate_forecasts(
+    obs_forecasts,
+    test_data=test_data,
+    metrics=[MAE(), MeanWeightedSumQuantileLoss(quantile_levels=[0.1, 0.5, 0.9])],
+    axis=(0, 2),  # per-node metrics (use axis=None for aggregate)
+)
 
-# 5. Level 2 — Interventional "what-if" forecast using Pearl's do()
+# 6. Level 2 — Interventional "what-if" forecast using Pearl's do()
 high_price_forecasts = list(
-    predictor.predict(do(test_dataset, {"price": 20.0}, prediction_length=12, dag=dag))
+    predictor.predict(do(test_data.input, {"price": 20.0}, prediction_length=12, dag=dag))
 )
 low_price_forecasts = list(
-    predictor.predict(do(test_dataset, {"price": 10.0}, prediction_length=12, dag=dag))
+    predictor.predict(do(test_data.input, {"price": 10.0}, prediction_length=12, dag=dag))
 )
 
-# 6. Level 3 — True Pearl counterfactual (Abduction -> Action -> Prediction)
-# Accepts full series (length T + H) or (input, label) pairs from gluonts.dataset.split.split
+# 7. Level 3 — True Pearl counterfactual (Abduction -> Action -> Prediction)
+# Accepts TestData (input, label) pairs from split() or full series of length T + H
 cf_forecasts = list(
     predictor.predict(
         counterfactual(
-            full_test_dataset,
+            test_data,
             {"price": 10.0},
             prediction_length=12,
             dag=dag,
@@ -158,16 +178,51 @@ cf_forecasts = list(
 
 For datasets with separate 1D fields (e.g., `"control"` and `"target"` keys), use `StackCausalFields(fields=["control", "target"])` together with `CausalDAG.control_target()`.
 
-## Examples
+---
 
-1. **Synthetic Simpson's Paradox (Sign Reversal)** — [examples/example_causal_dag_simpsons_paradox.py](../../../../../examples/example_causal_dag_simpsons_paradox.py) (`--output-plot examples/simpsons_paradox_causal_dag.png`):
+## Practical Causal Modeling Guidance
+
+Real-world time series benchmarks highlight four key specification practices when applying `CausalDAGEstimator`:
+
+1. **Avoid calendar collinearity (positivity violations)**: If an intervened variable is nearly deterministic given default `time_features` (e.g., state SNAP benefit days in M5 Walmart are deterministic functions of `day_of_month`), the transformer can attribute the treatment effect to `time_features` instead of the causal parent edge. Pass an explicit `time_features` subset (e.g., `[day_of_week, month_of_year]`) to preserve positivity.
+2. **Use `lag_edges` to block spurious lag proxies and reverse causality**:
+   - In M5 Walmart, allowing lagged `snap -> sales` with `lags_seq=[1, 2, 7, 14, 28]` lets `snap_{t-14}` act as a spurious late-month post-payday calendar proxy; restricting `snap` to act contemporaneously both improved `sales` accuracy and recovered the positive SNAP sales lift (`+9.6%`, closely tracking the empirical `+7.4%` lift).
+   - In physical/economic systems (ERCOT weather, ETTh transformer oil temperature, M5 store-wide foot traffic), omitting reverse edges in `lag_edges` guarantees structural invariance under `do()` across the entire rollout horizon.
+3. **Match temporal resolution to the causal mechanism**: When high-frequency lag-1 autocorrelation dominates a slow physical driver (e.g., hourly ERCOT load has lag-1 autocorrelation `0.87`), aggregating to the timescale of the mechanism (daily peak `temp_max -> load_peak_gw -> price_mean`) cleanly exposes multi-step mediation (`+1.72 GW` mean / `+2.25 GW` Day-14 peak load under `do(Temp=100°F vs 70°F)` and `+$1.10/MWh per GW` direct load slope).
+4. **Keep `scaling=None` for discrete heads**: Use `scaling=None` for `BernoulliOutput`, `PoissonOutput`, and `NegativeBinomialOutput` so predictions stay on their exact discrete support (`{0, 1}` or `{0, 1, 2, ...}`) and Level-3 counterfactual posterior abduction (`u ~ Uniform(F(x-1), F(x))`) achieves exact consistency (`0.0000` error).
+
+---
+
+## Examples & Real-World Benchmarks
+
+| Dataset | Domain & DAG | Per-Node Heads | Key Result |
+| --- | --- | --- | --- |
+| **Synthetic Retail** ([script](../../../../../examples/example_causal_dag_simpsons_paradox.py)) | `demand -> price -> sales`, `demand -> sales` | `Normal`, `Gamma`, `StudentT` | Recovers true negative price ATE while conditional `DeepAR` flips sign (**Simpson's Paradox**) |
+| **Dominick's Orange Juice** ([script](../../../../../examples/example_causal_dag_dominicks_oj.py)) | 249 store-brand weekly series: `feat -> price -> logmove`, `feat -> logmove` | `Bernoulli`, `Gamma`, `StudentT` | Eliminates ad-flyer confounding bias on price elasticity + joint `do(feat, price)` policy decomposition |
+| **ERCOT Houston Grid** ([script](../../../../../examples/example_causal_dag_ercot.py)) | 4 years (2015–2018) real power market: `temp_max -> load_peak_gw -> price_mean` (strict `lag_edges`) | `Normal`, `Gamma`, `StudentT` | Overall `wQL = 0.0392`; `do(Temp=100°F vs 70°F)` adds `+1.72 GW` mean (`+2.25 GW` Day-14) load; direct `do(Load)` slope `+$1.10/MWh per GW`; Level-3 `-20%` load-shaving cuts `2018-08-05` spike `$44.97 -> $39.47/MWh` (`0.0001` consistency error) |
+| **M5 Walmart Grocery** ([script](../../../../../examples/example_causal_dag_m5.py)) | 60 `FOODS_3` items (CA/TX/WI): `snap -> store_traffic -> sales`, `snap -> sales`, `sell_price -> sales` | `Bernoulli`, `Gamma`, `Gamma`, `NegativeBinomial` | Overall `wQL = 0.1575` (`sales MAE = 7.71`); `do(SNAP=1 vs 0) = +9.6%` (empirical `+7.4%`), `do(Traffic 1.4x vs 0.7x) = +98.8%`; exact discrete `NegativeBinomial` Level-3 consistency (`0.0000` error) |
+| **GluonTS `ett_small_1h`** ([script](../../../../../examples/example_causal_dag_ett.py)) | 7-node physical DAG (`ETTh1` & `ETTh2`): `{HUFL..LULL} -> OT` (strict `lag_edges`) | `StudentT` | Overall `wQL = 0.0759` (`OT wQL = 0.0530`, `MAE = 1.77°C`); `do(OT)` has near-zero leakage on loads; Level-3 50% load shedding cools `2018-06-24` peak day `40.46°C -> 38.64°C` (`0.0000` consistency error) |
+
+1. **Synthetic Simpson's Paradox (Sign Reversal)** — [examples/example_causal_dag_simpsons_paradox.py](../../../../../examples/example_causal_dag_simpsons_paradox.py):
 
 ![Simpson's Paradox: Conditional DeepAR vs Temporal Causal DAG](../../../../../examples/simpsons_paradox_causal_dag.png)
 
-2. **Real-World Dominick's Orange Juice Retail Panel** — [examples/example_causal_dag_dominicks_oj.py](../../../../../examples/example_causal_dag_dominicks_oj.py) (`--output-plot examples/dominicks_oj_causal_dag.png`), using `PandasDataset.from_long_dataframe`, `split`, `BernoulliOutput`, `GammaOutput`, `StudentTOutput`, `MultivariateEvaluator`, and `do()`:
+2. **Real-World Dominick's Orange Juice Retail Panel** — [examples/example_causal_dag_dominicks_oj.py](../../../../../examples/example_causal_dag_dominicks_oj.py):
 
 ![Dominick's Orange Juice: Real-World Confounding & Policy Decomposition](../../../../../examples/dominicks_oj_causal_dag.png)
 
-3. **Level-2 `do()` vs Level-3 Pearl Counterfactuals (Abduction $\to$ Action $\to$ Prediction)**:
+3. **Real-World ERCOT Houston Electricity Market** — [examples/example_causal_dag_ercot.py](../../../../../examples/example_causal_dag_ercot.py):
+
+![ERCOT Houston: Causal Mediation & Demand-Response Counterfactuals](../../../../../examples/ercot_houston_causal_dag.png)
+
+4. **Real-World M5 Walmart Grocery Panel** — [examples/example_causal_dag_m5.py](../../../../../examples/example_causal_dag_m5.py):
+
+![M5 Walmart Grocery: Heterogeneous Causal DAG & Discrete Counterfactuals](../../../../../examples/m5_walmart_causal_dag.png)
+
+5. **Real-World GluonTS `ett_small_1h` (7-Node Physical Transformer DAG)** — [examples/example_causal_dag_ett.py](../../../../../examples/example_causal_dag_ett.py):
+
+![GluonTS ett_small_1h: Physical Load to Oil Temperature Causal DAG](../../../../../examples/ett_causal_dag.png)
+
+6. **Level-2 `do()` vs Level-3 Pearl Counterfactuals (Abduction $\to$ Action $\to$ Prediction)**:
 
 ![Level-2 Interventional do() vs Level-3 Pearl Counterfactuals](../../../../../examples/pearl_counterfactual_causal_dag.png)
