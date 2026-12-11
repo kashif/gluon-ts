@@ -132,13 +132,13 @@ def plot_ett_results(
             high_load_ot_samples,
             "#d62728",
             "^",
-            "do(Loads = High +1.5σ) [50%/90% PI]",
+            "do(Loads = 1.5× Overload) [50%/90% PI]",
         ),
         (
             low_load_ot_samples,
             "#1f77b4",
             "v",
-            "do(Loads = Low -1.5σ) [50%/90% PI]",
+            "do(Loads = 0.5× Shedding) [50%/90% PI]",
         ),
     ]:
         med = np.median(samples, axis=0)
@@ -299,12 +299,6 @@ def main() -> None:
         lag_edges=lag_edges,
     )
 
-    etth2_train = mv_entries[1]["target"][
-        :, : -(num_windows * prediction_length)
-    ]
-    etth2_mean = etth2_train.mean(axis=1)
-    etth2_std = etth2_train.std(axis=1)
-
     with tempfile.TemporaryDirectory() as tmp_dir:
         estimator = CausalDAGEstimator(
             freq=freq,
@@ -348,42 +342,46 @@ def main() -> None:
             obs_fcsts, test_data=test_data, metrics=metrics, axis=(0, 2)
         )
 
-        # 2. Level-2 Load Overload vs Shedding Stress Test on ETTh2 windows
+        # 2. Level-2 Proportional Load Overload (1.5x) vs Shedding (0.5x) on ETTh2
+        #    Proportional scaling preserves each winding's signed power-flow direction.
         etth2_pairs = [
             (inp, lbl) for inp, lbl in test_pairs if inp["item_id"] == "ETTh2"
         ]
         etth2_inputs = [inp for inp, _ in etth2_pairs]
         etth2_obs_fcsts = list(predictor.predict(etth2_inputs))
 
-        high_load_interv = {
-            ch: float(etth2_mean[i] + 1.5 * etth2_std[i])
-            for i, ch in enumerate(LOAD_CHANNELS)
-        }
-        low_load_interv = {
-            ch: float(etth2_mean[i] - 1.5 * etth2_std[i])
-            for i, ch in enumerate(LOAD_CHANNELS)
-        }
+        high_load_inputs = []
+        low_load_inputs = []
+        for inp, lbl in etth2_pairs:
+            high_load_inputs.extend(
+                list(
+                    do(
+                        [inp],
+                        {
+                            ch: 1.5 * lbl["target"][i]
+                            for i, ch in enumerate(LOAD_CHANNELS)
+                        },
+                        prediction_length=prediction_length,
+                        dag=dag,
+                    )
+                )
+            )
+            low_load_inputs.extend(
+                list(
+                    do(
+                        [inp],
+                        {
+                            ch: 0.5 * lbl["target"][i]
+                            for i, ch in enumerate(LOAD_CHANNELS)
+                        },
+                        prediction_length=prediction_length,
+                        dag=dag,
+                    )
+                )
+            )
 
-        fcst_high = list(
-            predictor.predict(
-                do(
-                    etth2_inputs,
-                    high_load_interv,
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
-        )
-        fcst_low = list(
-            predictor.predict(
-                do(
-                    etth2_inputs,
-                    low_load_interv,
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
-        )
+        fcst_high = list(predictor.predict(high_load_inputs))
+        fcst_low = list(predictor.predict(low_load_inputs))
 
         high_load_ot_samples = np.mean(
             [f.samples[:, :, 6] for f in fcst_high], axis=0
@@ -498,7 +496,7 @@ def main() -> None:
         f"MAE: {per_node_df['MAE[0.5]'].iloc[6]:.4f}°C"
     )
     print(
-        "\n--- Level-2 Load Stress Test on ETTh2: do(+1.5σ) vs do(-1.5σ) ---"
+        "\n--- Level-2 Proportional Load Stress Test on ETTh2: do(1.5x) vs do(0.5x) ---"
     )
     print(
         f"  Mean 24h Oil Temp: {high_load_ot.mean():.2f}°C vs {low_load_ot.mean():.2f}°C "

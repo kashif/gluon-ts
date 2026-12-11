@@ -23,18 +23,14 @@ Dataset:
     * ``price_mean``: daily mean wholesale Settlement Point Price ($/MWh)
     * ``is_non_workday``: known exogenous weekend/public holiday indicator
 
-Physical Temporal Causal DAG (with strict lagged exclusions):
-        temp_max (NormalOutput)
-         /   \\
-        ▼     ▼
-    load_peak_gw ─▶ price_mean (StudentTOutput)
-    (GammaOutput)
+Physical Temporal Causal DAG (pure mediation with strict lagged exclusions):
+    temp_max (NormalOutput) ──▶ load_peak_gw (GammaOutput) ──▶ price_mean (StudentTOutput)
 
     Lagged exclusions (`lag_edges`):
     * Weather (`temp_max`) is strictly exogenous: neither `load_peak_gw` nor
       `price_mean` can influence future `temp_max`.
-    * `temp_max` and `load_peak_gw` drive future `load_peak_gw` (thermal
-      inertia) and `price_mean`.
+    * `temp_max` drives `load_peak_gw` (cooling/heating demand), and
+      `load_peak_gw` drives `price_mean` via the merit-order supply curve.
 
 Demonstrates all three levels of Pearl's Causal Hierarchy using GluonTS's
 ``PandasDataset``, ``split``, ``TestData``, ``evaluate_forecasts``,
@@ -342,11 +338,11 @@ def main() -> None:
     )
     test_pairs = list(test_data)
 
-    # Physical Causal DAG with strict lagged exclusions (weather is strictly exogenous)
+    # Physical Mediation Causal DAG with strict lagged exclusions:
+    # weather is strictly exogenous and drives wholesale price via grid load.
     dag = CausalDAG.from_edges(
         edges=[
             ("temp_max", "load_peak_gw"),
-            ("temp_max", "price_mean"),
             ("load_peak_gw", "price_mean"),
         ],
         node_names=["temp_max", "load_peak_gw", "price_mean"],
@@ -354,7 +350,6 @@ def main() -> None:
             ("temp_max", "temp_max"),
             ("temp_max", "load_peak_gw"),
             ("load_peak_gw", "load_peak_gw"),
-            ("temp_max", "price_mean"),
             ("load_peak_gw", "price_mean"),
             ("price_mean", "price_mean"),
         ],

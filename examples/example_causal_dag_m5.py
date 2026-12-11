@@ -225,8 +225,8 @@ def plot_m5_results(
     # Panel 1: Level-2 SNAP Policy with 50% & 90% Quantile Bands
     ax = axes[0]
     for samples, color, ls, marker, label in [
-        (snap_on_samples, "#2ca02c", "-", "o", "do(SNAP = 1) [50%/90% PI]"),
-        (snap_off_samples, "#d62728", "--", "x", "do(SNAP = 0) [50%/90% PI]"),
+        (snap_on_samples, "#0072B2", "-", "o", "do(SNAP = 1) [50%/90% PI]"),
+        (snap_off_samples, "#D55E00", "--", "s", "do(SNAP = 0) [50%/90% PI]"),
     ]:
         med = np.median(samples, axis=0)
         q25, q75 = np.quantile(samples, [0.25, 0.75], axis=0)
@@ -236,13 +236,13 @@ def plot_m5_results(
             med,
             color=color,
             linestyle=ls,
-            linewidth=2.1,
+            linewidth=2.2,
             marker=marker,
             markersize=4,
             label=label,
         )
-        ax.fill_between(days, q25, q75, color=color, alpha=0.22)
-        ax.fill_between(days, q05, q95, color=color, alpha=0.10)
+        ax.fill_between(days, q25, q75, color=color, alpha=0.18)
+        ax.fill_between(days, q05, q95, color=color, alpha=0.07)
     ax.set_title(
         "1. Level-2 SNAP Policy: do(SNAP=1) vs do(SNAP=0)", fontsize=11
     )
@@ -293,16 +293,16 @@ def plot_m5_results(
                 alpha=0.10,
             )
     cf_l2_fcst.copy_dim(3).plot(
-        intervals=(0.5, 0.9),
+        intervals=(),
         ax=ax,
-        color="#ff7f0e",
-        name="Level-2 do(SNAP=0) [50%/90% PI]",
+        color="#D55E00",
+        name="Level-2 do(SNAP=0) [median]",
     )
     cf_l3_fcst.copy_dim(3).plot(
-        intervals=(0.5, 0.9),
+        intervals=(),
         ax=ax,
-        color="#1f77b4",
-        name="Level-3 CF do(SNAP=0) [50%/90% PI]",
+        color="#0072B2",
+        name="Level-3 CF do(SNAP=0) [median]",
     )
     ax.plot(
         dates,
