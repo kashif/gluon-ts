@@ -79,7 +79,9 @@ class _StructuralHead(nn.Module):
                     layers.append(nn.Dropout(dropout))
                 curr_dim = hid
 
-        self.mlp: nn.Module = nn.Sequential(*layers) if layers else nn.Identity()
+        self.mlp: nn.Module = (
+            nn.Sequential(*layers) if layers else nn.Identity()
+        )
         proj_in = curr_dim + (
             num_parents if num_layers > 0 and num_parents > 0 else 0
         )
@@ -123,12 +125,12 @@ class CausalDAGModel(nn.Module):
     """
     Temporal Structural Causal Model (SCM) over a ``K``-node ``CausalDAG``.
 
-    This generalizes Causal DeepAR from a 2-node RNN (``control -> target``)
-    to an arbitrary ``K``-node temporal causal DAG with:
+    Models the joint distribution of ``K`` endogenous time-series variables
+    with:
 
     * A pluggable causal sequence backbone (defaulting to a pre-norm
       ``CausalTransformerBackbone`` with RoPE and KV-caching, or an
-      ``RNNBackbone`` for LSTM/GRU parity).
+      ``RNNBackbone`` for LSTM/GRU).
     * Per-node probabilistic distribution heads (e.g., ``StudentTOutput``,
       ``NormalOutput``, ``GammaOutput``, ``PoissonOutput``, etc.) evaluated in
       topological order of the contemporaneous DAG.
@@ -179,7 +181,7 @@ class CausalDAGModel(nn.Module):
         defaults to ``backbone.output_size``.
     structural_num_layers
         Number of hidden MLP layers in each node's structural head. Use ``0``
-        for a direct linear projection (matching original CausalDeepAR).
+        for a direct linear projection.
     structural_dropout
         Dropout rate inside structural heads.
     node_loss_weights
@@ -482,7 +484,9 @@ class CausalDAGModel(nn.Module):
             static_feat = torch.cat(
                 (base_static, log_abs_loc, log_scale), dim=-1
             )
-            expanded_static = unsqueeze_expand(static_feat, dim=1, size=seq_len)
+            expanded_static = unsqueeze_expand(
+                static_feat, dim=1, size=seq_len
+            )
             return torch.cat((lags_flat, expanded_static, time_feat), dim=-1)
 
         # Strict lagged causal graph mode: one masked stream per destination node j.
@@ -498,8 +502,10 @@ class CausalDAGModel(nn.Module):
         masked_loc = log_abs_loc.unsqueeze(1) * mask[None, :, :]  # (B, K, K)
         masked_scale = log_scale.unsqueeze(1) * mask[None, :, :]  # (B, K, K)
         exp_base_static = unsqueeze_expand(base_static, dim=1, size=num_nodes)
-        node_eye = self._node_eye.to(dtype=lags.dtype).unsqueeze(0).expand(
-            bsz, -1, -1
+        node_eye = (
+            self._node_eye.to(dtype=lags.dtype)
+            .unsqueeze(0)
+            .expand(bsz, -1, -1)
         )
         per_node_static = torch.cat(
             (exp_base_static, masked_loc, masked_scale, node_eye), dim=-1
@@ -578,9 +584,7 @@ class CausalDAGModel(nn.Module):
         else:
             seq_input = scaled_context
 
-        prior_input = (
-            past_target[:, : -self.context_length, :] - loc
-        ) / scale
+        prior_input = (past_target[:, : -self.context_length, :] - loc) / scale
 
         lags = lagged_sequence_values(
             self.lags_seq, prior_input, seq_input, dim=1
@@ -588,9 +592,7 @@ class CausalDAGModel(nn.Module):
 
         time_feat = torch.cat(
             (
-                take_last(
-                    past_time_feat, dim=1, num=self.context_length - 1
-                ),
+                take_last(past_time_feat, dim=1, num=self.context_length - 1),
                 future_time_feat,
             ),
             dim=1,
@@ -713,9 +715,9 @@ class CausalDAGModel(nn.Module):
         repeated_time_feat = future_time_feat.repeat_interleave(
             num_parallel_samples, dim=0
         )
-        repeated_past_scaled = (
-            (past_target - loc) / scale
-        ).repeat_interleave(num_parallel_samples, dim=0)
+        repeated_past_scaled = ((past_target - loc) / scale).repeat_interleave(
+            num_parallel_samples, dim=0
+        )
 
         repeated_interventions = (
             future_interventions.repeat_interleave(num_parallel_samples, dim=0)
@@ -744,7 +746,9 @@ class CausalDAGModel(nn.Module):
                 )
 
             raw_nodes: List[Optional[torch.Tensor]] = [None] * self.num_nodes
-            scaled_nodes: List[Optional[torch.Tensor]] = [None] * self.num_nodes
+            scaled_nodes: List[Optional[torch.Tensor]] = [
+                None
+            ] * self.num_nodes
 
             for j in topo_order:
                 h_j = self._node_hidden(h_k, j)  # (B * S, 1, d_backbone)

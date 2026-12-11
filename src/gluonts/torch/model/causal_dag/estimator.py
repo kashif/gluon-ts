@@ -72,15 +72,14 @@ TRAINING_INPUT_NAMES = CORE_INPUT_NAMES + [
 
 class CausalDAGEstimator(PyTorchLightningEstimator):
     """
-    Estimator for training a temporal Structural Causal Model (``CausalDAGModel``)
-    over a ``K``-node ``CausalDAG``.
+    Estimator for training a temporal Structural Causal Model
+    (``CausalDAGModel``) over a ``K``-node ``CausalDAG``.
 
-    This is a PyTorch Lightning GluonTS port and generalization of
-    ``CausalDeepAR`` that models an arbitrary temporal causal DAG over
-    multivariate targets of shape ``(K, T)``, defaults to a pre-norm
-    Causal Transformer backbone with RoPE and KV-caching (with an optional
-    LSTM/GRU backbone for CausalDeepAR parity), and supports Pearl's ``do()``
-    interventions at inference time for "what-if" forecasting.
+    Models an arbitrary temporal causal DAG over multivariate targets of
+    shape ``(K, T)``, defaults to a pre-norm Causal Transformer backbone with
+    RoPE and KV-caching (with an optional LSTM/GRU backbone), and supports
+    Pearl's ``do()`` interventions at inference time for "what-if"
+    forecasting.
 
     Parameters
     ----------
@@ -96,8 +95,8 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         (default: ``prediction_length``).
     backbone
         Pluggable ``TemporalBackboneConfig``. Defaults to
-        ``CausalTransformerConfig()``. Pass ``RNNBackboneConfig(...)`` for
-        LSTM/GRU parity with original CausalDeepAR.
+        ``CausalTransformerConfig()``. Pass ``RNNBackboneConfig(...)`` to use
+        an LSTM/GRU backbone.
     distr_outputs
         Single ``DistributionOutput`` shared by all nodes or a list of ``K``
         per-node ``DistributionOutput`` instances (default: ``StudentTOutput()``).

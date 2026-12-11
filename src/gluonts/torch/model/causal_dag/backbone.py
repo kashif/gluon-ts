@@ -45,9 +45,7 @@ def _repeat_batch_tensor(
     assert total % group_size == 0
     batch_size = total // group_size
     new_shape = (
-        shape[:batch_dim]
-        + [batch_size, group_size]
-        + shape[batch_dim + 1 :]
+        shape[:batch_dim] + [batch_size, group_size] + shape[batch_dim + 1 :]
     )
     expanded = tensor.reshape(new_shape).repeat_interleave(
         repeats, dim=batch_dim
@@ -400,9 +398,7 @@ class CausalTransformerBackbone(TemporalBackbone):
             seq_len = h.shape[1]
             if offset + seq_len > self.max_seq_len:
                 positions = (
-                    torch.arange(
-                        offset, offset + seq_len, device=h.device
-                    )
+                    torch.arange(offset, offset + seq_len, device=h.device)
                     % self.max_seq_len
                 )
                 pos = self.pos_emb[positions]
@@ -503,8 +499,7 @@ class CausalTransformerConfig(TemporalBackboneConfig):
 
 class RNNBackbone(TemporalBackbone):
     """
-    Recurrent (LSTM / GRU) causal backbone providing parity with the original
-    CausalDeepAR architecture.
+    Recurrent (LSTM / GRU) causal temporal backbone.
     """
 
     def __init__(

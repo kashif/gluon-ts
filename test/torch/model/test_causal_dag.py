@@ -112,7 +112,9 @@ def test_causal_transformer_kv_cache_and_causality(use_rope: bool):
     x_perturbed = x.clone()
     x_perturbed[:, 8:, :] += 100.0
     perturbed_out, _ = backbone(x_perturbed, state=None)
-    assert torch.allclose(full_out[:, :8, :], perturbed_out[:, :8, :], atol=1e-6)
+    assert torch.allclose(
+        full_out[:, :8, :], perturbed_out[:, :8, :], atol=1e-6
+    )
 
 
 @pytest.mark.parametrize("cell_type", ["LSTM", "GRU"])
@@ -285,7 +287,8 @@ def test_heterogeneous_distributions_per_node_scaling_and_missing_values():
     batch = model.describe_inputs(batch_size=2).zeros()
     batch["past_target"] = torch.stack(
         [
-            torch.randn(2, model._past_length) * 5.0,  # Normal (can be negative)
+            torch.randn(2, model._past_length)
+            * 5.0,  # Normal (can be negative)
             torch.rand(2, model._past_length) * 10.0 + 1.0,  # Gamma (> 0)
             torch.randint(0, 10, (2, model._past_length)).float(),  # Poisson
         ],
@@ -488,10 +491,10 @@ def test_estimator_with_features_and_chained_do(tmp_path):
         assert np.allclose(f.samples[:, 4:, 1], 0.0)
 
 
-def test_stack_causal_fields_legacy_control_target_format(tmp_path):
+def test_stack_causal_fields_control_target_format(tmp_path):
     """
-    Verify migration helper for legacy pytorch-ts causal_deepar datasets
-    containing separate 1D `control` and `target` fields.
+    Verify ``StackCausalFields`` helper for datasets with separate 1D
+    ``control`` and ``target`` fields.
     """
     freq = "1D"
     T, H = 60, 5
@@ -508,7 +511,9 @@ def test_stack_causal_fields_legacy_control_target_format(tmp_path):
             "control": np.concatenate(
                 [
                     np.linspace(0.0, 1.0, T, dtype=np.float32),
-                    np.array([5.0, 5.0, np.nan, np.nan, 10.0], dtype=np.float32),
+                    np.array(
+                        [5.0, 5.0, np.nan, np.nan, 10.0], dtype=np.float32
+                    ),
                 ]
             ),
             "target": np.linspace(1.0, 3.0, T, dtype=np.float32),
@@ -579,7 +584,9 @@ def test_custom_pluggable_backbone_extensibility():
             self.hidden_size = hidden_size
 
         def build(self, input_size: int) -> MLPBackbone:
-            return MLPBackbone(input_size=input_size, hidden_size=self.hidden_size)
+            return MLPBackbone(
+                input_size=input_size, hidden_size=self.hidden_size
+            )
 
     dag = CausalDAG.control_target()
     model = CausalDAGModel(
@@ -688,12 +695,21 @@ def test_synthetic_scm_causal_effect_recovery(tmp_path):
         assert np.allclose(fl.samples[:, :, 0], -2.0)
 
     # True ATE at k=0: E[Y_0 | do(C=2)] - E[Y_0 | do(C=-2)] = 3.0 * (2 - (-2)) = 12.0
-    ate_step0 = np.mean([fh.mean[0, 1] - fl.mean[0, 1] for fh, fl in zip(fcst_high, fcst_low)])
-    assert 8.0 < ate_step0 < 16.0, f"Expected step-0 ATE near 12.0, got {ate_step0:.2f}"
+    ate_step0 = np.mean(
+        [fh.mean[0, 1] - fl.mean[0, 1] for fh, fl in zip(fcst_high, fcst_low)]
+    )
+    assert 8.0 < ate_step0 < 16.0, (
+        f"Expected step-0 ATE near 12.0, got {ate_step0:.2f}"
+    )
 
     # Multi-step compounding effect: at steady state with AR(1)=0.4,
     # E[Y_k | do(C=2)] - E[Y_k | do(C=-2)] grows beyond 12.0 toward 12 / (1 - 0.4) = 20.0
-    ate_last = np.mean([fh.mean[-1, 1] - fl.mean[-1, 1] for fh, fl in zip(fcst_high, fcst_low)])
+    ate_last = np.mean(
+        [
+            fh.mean[-1, 1] - fl.mean[-1, 1]
+            for fh, fl in zip(fcst_high, fcst_low)
+        ]
+    )
     assert ate_last > ate_step0, (
         f"Expected compounding temporal causal effect (ate_last={ate_last:.2f} > "
         f"ate_step0={ate_step0:.2f})"
@@ -833,7 +849,8 @@ def test_simpsons_paradox_vs_conditional_deepar(tmp_path):
 
     cond_train, cond_test_tmpl = split(cond_data, offset=-H)
     cond_test_inputs = [
-        inp for inp, _ in cond_test_tmpl.generate_instances(prediction_length=H)
+        inp
+        for inp, _ in cond_test_tmpl.generate_instances(prediction_length=H)
     ][:6]
 
     # 1. Naive conditional DeepAR (price as known dynamic covariate)
@@ -868,8 +885,12 @@ def test_simpsons_paradox_vs_conditional_deepar(tmp_path):
             out.append(e_copy)
         return out
 
-    da_high = list(deepar_pred.predict(set_future_price(cond_test_inputs, 20.0)))
-    da_low = list(deepar_pred.predict(set_future_price(cond_test_inputs, 10.0)))
+    da_high = list(
+        deepar_pred.predict(set_future_price(cond_test_inputs, 20.0))
+    )
+    da_low = list(
+        deepar_pred.predict(set_future_price(cond_test_inputs, 10.0))
+    )
     deepar_ate = float(
         np.mean([fh.mean[0] - fl.mean[0] for fh, fl in zip(da_high, da_low)])
     )
@@ -926,7 +947,9 @@ def test_simpsons_paradox_vs_conditional_deepar(tmp_path):
         )
     )
     causal_ate = float(
-        np.mean([fh.mean[0, 2] - fl.mean[0, 2] for fh, fl in zip(c_high, c_low)])
+        np.mean(
+            [fh.mean[0, 2] - fl.mean[0, 2] for fh, fl in zip(c_high, c_low)]
+        )
     )
 
     # Simpson's Paradox: conditional DeepAR predicts the WRONG (positive) sign!

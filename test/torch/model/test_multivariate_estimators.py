@@ -22,6 +22,7 @@ import numpy as np
 from gluonts.dataset.repository import get_dataset
 from gluonts.dataset.multivariate_grouper import MultivariateGrouper
 from gluonts.model.predictor import Predictor
+from gluonts.torch.model.causal_dag import CausalDAG, CausalDAGEstimator
 from gluonts.torch.model.forecast import DistributionForecast
 from gluonts.torch.model.i_transformer import ITransformerEstimator
 
@@ -31,6 +32,16 @@ from gluonts.torch.model.i_transformer import ITransformerEstimator
     [
         lambda dataset: ITransformerEstimator(
             prediction_length=dataset.metadata.prediction_length,
+            batch_size=4,
+            num_batches_per_epoch=3,
+            trainer_kwargs=dict(max_epochs=2),
+        ),
+        lambda dataset: CausalDAGEstimator(
+            freq=dataset.metadata.freq,
+            prediction_length=dataset.metadata.prediction_length,
+            dag=CausalDAG.chain(
+                int(dataset.metadata.feat_static_cat[0].cardinality)
+            ),
             batch_size=4,
             num_batches_per_epoch=3,
             trainer_kwargs=dict(max_epochs=2),
@@ -81,6 +92,18 @@ def test_multivariate_estimator_constant_dataset(
         lambda freq, prediction_length: ITransformerEstimator(
             prediction_length=prediction_length,
             batch_size=4,
+            trainer_kwargs=dict(max_epochs=2),
+        ),
+        lambda freq, prediction_length: CausalDAGEstimator(
+            freq=freq,
+            prediction_length=prediction_length,
+            dag=CausalDAG.chain(3),
+            num_feat_dynamic_real=3,
+            num_feat_static_cat=2,
+            num_feat_static_real=1,
+            cardinality=[2, 2],
+            batch_size=4,
+            num_batches_per_epoch=3,
             trainer_kwargs=dict(max_epochs=2),
         ),
     ],

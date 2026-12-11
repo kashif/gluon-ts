@@ -1,6 +1,6 @@
 # Temporal Causal DAG Forecasting (`CausalDAGEstimator`)
 
-`CausalDAGEstimator` is a PyTorch Lightning GluonTS model for **probabilistic interventional ("what-if") time series forecasting** over a temporal Structural Causal Model (SCM). It generalizes [`pytorch-ts`'s `causal_deepar`](https://github.com/zalandoresearch/pytorch-ts/tree/master/pts/model/causal_deepar) from a 2-node RNN (`control -> target`) to an arbitrary $K$-node temporal causal DAG with a pluggable **Causal Transformer** (or LSTM/GRU) backbone and **per-node probabilistic distribution heads**.
+`CausalDAGEstimator` is a PyTorch Lightning GluonTS model for **probabilistic interventional ("what-if") time series forecasting** over a $K$-node temporal Structural Causal Model (SCM), combining a pluggable **Causal Transformer** (or LSTM/GRU) backbone with **per-node probabilistic distribution heads**.
 
 ---
 
@@ -117,7 +117,7 @@ estimator = CausalDAGEstimator(
     context_length=24,
     dag=dag,
     backbone=CausalTransformerConfig(d_model=64, nhead=4, num_layers=2),
-    # Or for LSTM/GRU parity with CausalDeepAR:
+    # Or use a recurrent backbone:
     # backbone=RNNBackboneConfig(hidden_size=40, num_layers=2, cell_type="LSTM"),
     distr_outputs={
         "demand": NormalOutput(),
@@ -142,6 +142,14 @@ low_price_forecasts = list(
 )
 ```
 
-For datasets in the legacy `pytorch-ts` `causal_deepar` format (separate 1D `"control"` and `"target"` keys), use `StackCausalFields(fields=["control", "target"])` together with `CausalDAG.control_target()`.
+For datasets with separate 1D fields (e.g., `"control"` and `"target"` keys), use `StackCausalFields(fields=["control", "target"])` together with `CausalDAG.control_target()`.
 
-See [examples/example_causal_dag_simpsons_paradox.py](../../../../../examples/example_causal_dag_simpsons_paradox.py) for a full runnable demonstration of Simpson's Paradox comparing `DeepAREstimator` vs `CausalDAGEstimator`.
+## Examples
+
+1. **Synthetic Simpson's Paradox (Sign Reversal)** — [examples/example_causal_dag_simpsons_paradox.py](../../../../../examples/example_causal_dag_simpsons_paradox.py) (`--output-plot examples/simpsons_paradox_causal_dag.png`):
+
+![Simpson's Paradox: Conditional DeepAR vs Temporal Causal DAG](../../../../../examples/simpsons_paradox_causal_dag.png)
+
+2. **Real-World Dominick's Orange Juice Retail Panel** — [examples/example_causal_dag_dominicks_oj.py](../../../../../examples/example_causal_dag_dominicks_oj.py) (`--output-plot examples/dominicks_oj_causal_dag.png`), using `PandasDataset.from_long_dataframe`, `split`, `BernoulliOutput`, `GammaOutput`, `StudentTOutput`, `MultivariateEvaluator`, and `do()`:
+
+![Dominick's Orange Juice: Real-World Confounding & Policy Decomposition](../../../../../examples/dominicks_oj_causal_dag.png)

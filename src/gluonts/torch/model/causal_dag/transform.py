@@ -281,14 +281,12 @@ def do(
 
 class StackCausalFields(SimpleTransformation):
     """
-    Stacks separate 1D time-series fields (such as ``["control", "target"]``
-    from legacy ``pytorch-ts`` ``causal_deepar`` datasets) into a single
-    multivariate ``(K, T)`` ``target`` array compatible with
+    Stacks separate 1D time-series fields (such as ``["control", "target"]``)
+    into a single multivariate ``(K, T)`` ``target`` array compatible with
     ``CausalDAGEstimator``.
 
     If ``extract_future_interventions=True`` and any input field extends past
-    the reference field's length ``T`` (as in legacy ``causal_deepar`` test
-    sets where ``control`` has length ``T + H`` with ``NaN`` or ``do``-values
+    the reference field's length ``T`` (containing ``NaN`` or ``do``-values
     in the horizon), the trailing ``[T:]`` slice is automatically extracted
     into the ``interventions`` field.
 

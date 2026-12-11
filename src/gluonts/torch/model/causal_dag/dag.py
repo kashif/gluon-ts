@@ -350,8 +350,7 @@ class CausalDAG:
         lag_adjacency: Optional[List[List[int]]] = None,
     ) -> "CausalDAG":
         """
-        Convenience constructor for the 2-node CausalDeepAR DAG:
-        ``control -> target``.
+        Convenience constructor for a 2-node DAG: ``control -> target``.
         """
         return cls(
             adjacency=[[0, 1], [0, 0]],
@@ -372,18 +371,24 @@ class CausalDAG:
         if num_nodes < 1:
             raise ValueError("`num_nodes` must be >= 1.")
         edges = [(i, i + 1) for i in range(num_nodes - 1)]
-        return cls.from_edges(
-            num_nodes=num_nodes,
-            edges=edges,
-            node_names=node_names,
-            lag_edges=None,
-        ) if lag_adjacency is None else cls(
-            adjacency=[
-                [1 if j == i + 1 else 0 for j in range(num_nodes)]
-                for i in range(num_nodes)
-            ],
-            node_names=list(node_names) if node_names is not None else None,
-            lag_adjacency=lag_adjacency,
+        return (
+            cls.from_edges(
+                num_nodes=num_nodes,
+                edges=edges,
+                node_names=node_names,
+                lag_edges=None,
+            )
+            if lag_adjacency is None
+            else cls(
+                adjacency=[
+                    [1 if j == i + 1 else 0 for j in range(num_nodes)]
+                    for i in range(num_nodes)
+                ],
+                node_names=list(node_names)
+                if node_names is not None
+                else None,
+                lag_adjacency=lag_adjacency,
+            )
         )
 
     @classmethod
