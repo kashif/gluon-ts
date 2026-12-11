@@ -11,7 +11,7 @@
 # express or implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
@@ -29,12 +29,9 @@ from gluonts.torch.util import (
     weighted_average,
 )
 
-from .backbone import (
-    CausalTransformerConfig,
-    TemporalBackbone,
-    TemporalBackboneConfig,
-)
+from .counterfactual import abduct_noise, predict_from_noise
 from .dag import CausalDAG, NodeRef
+from .transformer import CausalTransformer, KVCache
 
 
 class _StructuralHead(nn.Module):
@@ -51,7 +48,7 @@ class _StructuralHead(nn.Module):
 
     def __init__(
         self,
-        backbone_dim: int,
+        d_model: int,
         num_parents: int,
         distr_output: DistributionOutput,
         hidden_dim: Optional[int] = None,
@@ -66,7 +63,7 @@ class _StructuralHead(nn.Module):
 
         self.num_parents = num_parents
         self.num_layers = num_layers
-        in_features = backbone_dim + num_parents
+        in_features = d_model + num_parents
 
         layers: List[nn.Module] = []
         curr_dim = in_features
@@ -128,9 +125,9 @@ class CausalDAGModel(nn.Module):
     Models the joint distribution of ``K`` endogenous time-series variables
     with:
 
-    * A pluggable causal sequence backbone (defaulting to a pre-norm
-      ``CausalTransformerBackbone`` with RoPE and KV-caching, or an
-      ``RNNBackbone`` for LSTM/GRU).
+    * A pre-norm decoder-only ``CausalTransformer`` with Rotary Positional
+      Embeddings (RoPE) (or optional sinusoidal positional encoding) and
+      KV-caching for fast autoregressive rollouts.
     * Per-node probabilistic distribution heads (e.g., ``StudentTOutput``,
       ``NormalOutput``, ``GammaOutput``, ``PoissonOutput``, etc.) evaluated in
       topological order of the contemporaneous DAG.
@@ -164,9 +161,27 @@ class CausalDAGModel(nn.Module):
         Cardinalities of the static categorical features.
     embedding_dimension
         Optional embedding dimensions for static categorical features.
-    backbone
-        Pluggable ``TemporalBackboneConfig``. Defaults to
-        ``CausalTransformerConfig()``.
+    d_model
+        Embedding / hidden width of the ``CausalTransformer`` (default: ``64``).
+    nhead
+        Number of attention heads (default: ``4``).
+    num_layers
+        Number of causal transformer blocks (default: ``2``).
+    dim_feedforward
+        Hidden width of the transformer feed-forward sublayer
+        (default: ``128``).
+    dropout
+        Dropout rate applied inside the transformer (default: ``0.1``).
+    activation
+        Feed-forward activation: ``"gelu"``, ``"relu"``, or ``"silu"``
+        (default: ``"gelu"``).
+    use_rope
+        Whether to use Rotary Positional Embeddings instead of sinusoidal
+        positional encodings (default: ``True``).
+    rope_base
+        Base wavelength for RoPE frequencies (default: ``10000.0``).
+    max_seq_len
+        Maximum sequence / KV-cache length (default: ``2048``).
     distr_outputs
         Single ``DistributionOutput`` (shared across all nodes) or a list of
         ``K`` ``DistributionOutput`` objects (one per node). Defaults to
@@ -178,7 +193,7 @@ class CausalDAGModel(nn.Module):
         Optional default scale for ``MeanScaler``.
     structural_hidden_dim
         Hidden width of the per-node structural MLP head. If ``None``,
-        defaults to ``backbone.output_size``.
+        defaults to ``d_model``.
     structural_num_layers
         Number of hidden MLP layers in each node's structural head. Use ``0``
         for a direct linear projection.
@@ -207,7 +222,15 @@ class CausalDAGModel(nn.Module):
         num_feat_static_cat: int,
         cardinality: List[int],
         embedding_dimension: Optional[List[int]] = None,
-        backbone: Optional[TemporalBackboneConfig] = None,
+        d_model: int = 64,
+        nhead: int = 4,
+        num_layers: int = 2,
+        dim_feedforward: int = 128,
+        dropout: float = 0.1,
+        activation: str = "gelu",
+        use_rope: bool = True,
+        rope_base: float = 10000.0,
+        max_seq_len: int = 2048,
         distr_outputs: Optional[
             Union[
                 DistributionOutput,
@@ -338,25 +361,32 @@ class CausalDAGModel(nn.Module):
                 persistent=False,
             )
 
-        # Build pluggable causal temporal backbone
-        backbone_config = (
-            backbone if backbone is not None else CausalTransformerConfig()
-        )
-        self.backbone_input_size = self._compute_backbone_input_size()
-        self.backbone: TemporalBackbone = backbone_config.build(
-            self.backbone_input_size
+        # Build causal transformer
+        self.d_model = d_model
+        self.input_size = self._compute_input_size()
+        self.transformer = CausalTransformer(
+            input_size=self.input_size,
+            d_model=d_model,
+            nhead=nhead,
+            num_layers=num_layers,
+            dim_feedforward=dim_feedforward,
+            dropout=dropout,
+            activation=activation,
+            use_rope=use_rope,
+            rope_base=rope_base,
+            max_seq_len=max_seq_len,
         )
 
         # Build per-node structural heads
         head_hidden = (
             structural_hidden_dim
             if structural_hidden_dim is not None
-            else self.backbone.output_size
+            else self.d_model
         )
         self.node_heads = nn.ModuleList(
             [
                 _StructuralHead(
-                    backbone_dim=self.backbone.output_size,
+                    d_model=self.d_model,
                     num_parents=len(self.dag.parents(j)),
                     distr_output=self.distr_outputs[j],
                     hidden_dim=head_hidden,
@@ -371,7 +401,7 @@ class CausalDAGModel(nn.Module):
     def _past_length(self) -> int:
         return self.context_length + max(self.lags_seq)
 
-    def _compute_backbone_input_size(self) -> int:
+    def _compute_input_size(self) -> int:
         base = (
             self.num_nodes * len(self.lags_seq)
             + sum(self.embedding_dimension)
@@ -470,7 +500,7 @@ class CausalDAGModel(nn.Module):
         log_scale = scale.squeeze(1).log()
         return base_static, log_abs_loc, log_scale
 
-    def _assemble_backbone_inputs(
+    def _assemble_transformer_inputs(
         self,
         lags: torch.Tensor,  # (B, L, K, num_lags)
         time_feat: torch.Tensor,  # (B, L, D_time)
@@ -521,27 +551,27 @@ class CausalDAGModel(nn.Module):
         )
         return combined.reshape(bsz * num_nodes, seq_len, -1)
 
-    def _run_backbone(
+    def _run_transformer(
         self,
         lags: torch.Tensor,
         time_feat: torch.Tensor,
         base_static: torch.Tensor,
         log_abs_loc: torch.Tensor,
         log_scale: torch.Tensor,
-        state: Optional[Any] = None,
-    ) -> Tuple[torch.Tensor, Any]:
+        kv_cache: Optional[KVCache] = None,
+    ) -> Tuple[torch.Tensor, KVCache]:
         bsz, seq_len = lags.shape[0], lags.shape[1]
-        backbone_in = self._assemble_backbone_inputs(
+        transformer_in = self._assemble_transformer_inputs(
             lags=lags,
             time_feat=time_feat,
             base_static=base_static,
             log_abs_loc=log_abs_loc,
             log_scale=log_scale,
         )
-        h, new_state = self.backbone(backbone_in, state=state)
+        h, new_cache = self.transformer(transformer_in, kv_cache=kv_cache)
         if self.dag.has_lag_constraints:
             h = h.reshape(bsz, self.num_nodes, seq_len, -1)
-        return h, new_state
+        return h, new_cache
 
     def _node_hidden(self, h: torch.Tensor, j: int) -> torch.Tensor:
         if self.dag.has_lag_constraints:
@@ -614,7 +644,7 @@ class CausalDAGModel(nn.Module):
             scale,
         )
 
-    def forward(
+    def _rollout(
         self,
         feat_static_cat: torch.Tensor,
         feat_static_real: torch.Tensor,
@@ -623,39 +653,9 @@ class CausalDAGModel(nn.Module):
         past_observed_values: torch.Tensor,
         future_time_feat: torch.Tensor,
         future_interventions: Optional[torch.Tensor] = None,
+        abducted_noise: Optional[torch.Tensor] = None,
         num_parallel_samples: Optional[int] = None,
     ) -> torch.Tensor:
-        """
-        Produce interventional or observational sample forecasts.
-
-        Parameters
-        ----------
-        feat_static_cat
-            Shape ``(B, num_feat_static_cat)``.
-        feat_static_real
-            Shape ``(B, num_feat_static_real)``.
-        past_time_feat
-            Shape ``(B, past_length, num_feat_dynamic_real)``.
-        past_target
-            Shape ``(B, past_length, K)``.
-        past_observed_values
-            Shape ``(B, past_length, K)``.
-        future_time_feat
-            Shape ``(B, prediction_length, num_feat_dynamic_real)``.
-        future_interventions
-            Optional tensor of shape ``(B, prediction_length, K)``. ``NaN``
-            indicates natural/observational sampling; any finite value clamps
-            that node via Pearl's ``do()`` operator and propagates the effect
-            to contemporaneous descendants and future time steps.
-        num_parallel_samples
-            Number of Monte Carlo trajectories to draw per batch element.
-
-        Returns
-        -------
-        torch.Tensor
-            Sample trajectories of shape
-            ``(B, num_parallel_samples, prediction_length, K)``.
-        """
         if num_parallel_samples is None:
             num_parallel_samples = self.num_parallel_samples
 
@@ -677,13 +677,13 @@ class CausalDAGModel(nn.Module):
             future_time_feat=future_time_feat[:, :1, :],
             future_target=None,
         )
-        h_prefix, state = self._run_backbone(
+        h_prefix, kv_cache = self._run_transformer(
             lags=lags,
             time_feat=time_feat,
             base_static=base_static,
             log_abs_loc=log_abs_loc,
             log_scale=log_scale,
-            state=None,
+            kv_cache=None,
         )
 
         # Extract hidden representation for k = 0 and repeat for parallel sampling
@@ -698,8 +698,8 @@ class CausalDAGModel(nn.Module):
             )
             group_size = 1
 
-        repeated_state = self.backbone.repeat_state(
-            state, num_parallel_samples, group_size=group_size
+        repeated_cache = self.transformer.repeat_kv_cache(
+            kv_cache, num_parallel_samples, group_size=group_size
         )
         repeated_loc = loc.repeat_interleave(num_parallel_samples, dim=0)
         repeated_scale = scale.repeat_interleave(num_parallel_samples, dim=0)
@@ -736,13 +736,13 @@ class CausalDAGModel(nn.Module):
                     repeated_past_scaled[:, -1:, :],
                     dim=1,
                 )
-                h_k, repeated_state = self._run_backbone(
+                h_k, repeated_cache = self._run_transformer(
                     lags=step_lags,
                     time_feat=repeated_time_feat[:, k : k + 1, :],
                     base_static=repeated_base_static,
                     log_abs_loc=repeated_log_abs_loc,
                     log_scale=repeated_log_scale,
-                    state=repeated_state,
+                    kv_cache=repeated_cache,
                 )
 
             raw_nodes: List[Optional[torch.Tensor]] = [None] * self.num_nodes
@@ -751,7 +751,7 @@ class CausalDAGModel(nn.Module):
             ] * self.num_nodes
 
             for j in topo_order:
-                h_j = self._node_hidden(h_k, j)  # (B * S, 1, d_backbone)
+                h_j = self._node_hidden(h_k, j)  # (B * S, 1, d_model)
                 parents_j = self.dag.parents(j)
                 parent_vals = (
                     torch.cat(
@@ -769,7 +769,13 @@ class CausalDAGModel(nn.Module):
                 distr_j = self.distr_outputs[j].distribution(
                     params_j, loc=loc_j, scale=scale_j
                 )
-                sample_j = distr_j.sample()  # (B * S, 1)
+                if abducted_noise is not None:
+                    sample_j = predict_from_noise(
+                        distr_j, abducted_noise[:, k : k + 1, j]
+                    )
+                else:
+                    sample_j = distr_j.sample()  # (B * S, 1)
+
                 if self._nonnegative_flags[j]:
                     sample_j = torch.relu(sample_j)
 
@@ -797,6 +803,234 @@ class CausalDAGModel(nn.Module):
         samples = torch.cat(future_samples, dim=1)
         return samples.reshape(
             -1, num_parallel_samples, self.prediction_length, self.num_nodes
+        )
+
+    def counterfactual(
+        self,
+        feat_static_cat: torch.Tensor,
+        feat_static_real: torch.Tensor,
+        past_time_feat: torch.Tensor,
+        past_target: torch.Tensor,
+        past_observed_values: torch.Tensor,
+        future_time_feat: torch.Tensor,
+        future_target: torch.Tensor,
+        future_observed_values: Optional[torch.Tensor] = None,
+        future_interventions: Optional[torch.Tensor] = None,
+        num_parallel_samples: Optional[int] = None,
+    ) -> torch.Tensor:
+        """
+        Compute Pearl Level-3 counterfactual trajectories via
+        **Abduction -> Action -> Prediction**.
+
+        Given a factual observed horizon ``future_target`` (shape
+        ``(B, prediction_length, K)``), recovers each node's exogenous noise
+        ``u`` under the factual conditional distributions, applies any finite
+        ``future_interventions`` (mutilating incoming causal edges), and
+        unrolls the DAG forward while holding the abducted exogenous noise
+        fixed.
+
+        Parameters
+        ----------
+        feat_static_cat
+            Shape ``(B, num_feat_static_cat)``.
+        feat_static_real
+            Shape ``(B, num_feat_static_real)``.
+        past_time_feat
+            Shape ``(B, past_length, num_feat_dynamic_real)``.
+        past_target
+            Shape ``(B, past_length, K)``.
+        past_observed_values
+            Shape ``(B, past_length, K)``.
+        future_time_feat
+            Shape ``(B, prediction_length, num_feat_dynamic_real)``.
+        future_target
+            Factual observed horizon of shape ``(B, prediction_length, K)``.
+            ``NaN`` entries are treated as unobserved (fresh exogenous noise
+            is drawn for those entries).
+        future_observed_values
+            Optional binary mask of shape ``(B, prediction_length, K)``. If
+            ``None``, inferred from ``~torch.isnan(future_target)``.
+        future_interventions
+            Optional alternative scenario of shape
+            ``(B, prediction_length, K)`` where ``NaN`` keeps the node
+            unintervened and finite values apply Pearl's ``do()`` operator.
+        num_parallel_samples
+            Number of counterfactual trajectories per batch element (relevant
+            when discrete or unobserved nodes require posterior noise
+            sampling).
+
+        Returns
+        -------
+        torch.Tensor
+            Counterfactual trajectories of shape
+            ``(B, num_parallel_samples, prediction_length, K)``.
+        """
+        if num_parallel_samples is None:
+            num_parallel_samples = self.num_parallel_samples
+
+        if future_observed_values is None:
+            obs = (~torch.isnan(future_target)).to(dtype=future_target.dtype)
+        else:
+            obs = future_observed_values * (~torch.isnan(future_target)).to(
+                dtype=future_target.dtype
+            )
+
+        # Replace unobserved factual entries with per-node support values
+        safe_nodes = []
+        for j in range(self.num_nodes):
+            val_j = future_target[:, :, j]
+            obs_j = obs[:, :, j]
+            safe_j = torch.where(
+                obs_j > 0.0,
+                val_j,
+                torch.full_like(val_j, self.distr_outputs[j].value_in_support),
+            )
+            safe_nodes.append(safe_j.unsqueeze(-1))
+        safe_future_target = torch.cat(safe_nodes, dim=-1)
+
+        # Step 1: Abduction via a single parallel teacher-forced pass
+        (
+            lags,
+            time_feat,
+            base_static,
+            log_abs_loc,
+            log_scale,
+            loc,
+            scale,
+        ) = self._prepare_sequence_inputs(
+            feat_static_cat=feat_static_cat,
+            feat_static_real=feat_static_real,
+            past_time_feat=past_time_feat,
+            past_target=past_target,
+            past_observed_values=past_observed_values,
+            future_time_feat=future_time_feat,
+            future_target=safe_future_target,
+        )
+        h_full, _ = self._run_transformer(
+            lags=lags,
+            time_feat=time_feat,
+            base_static=base_static,
+            log_abs_loc=log_abs_loc,
+            log_scale=log_scale,
+            kv_cache=None,
+        )
+        if self.dag.has_lag_constraints:
+            h_future = h_full[:, :, -self.prediction_length :, :]
+        else:
+            h_future = h_full[:, -self.prediction_length :, :]
+
+        scaled_factual = (safe_future_target - loc) / scale
+        u_nodes: List[torch.Tensor] = []
+        for j in range(self.num_nodes):
+            h_j = self._node_hidden(h_future, j)
+            parents_j = self.dag.parents(j)
+            parent_vals = (
+                scaled_factual[:, :, parents_j] if parents_j else None
+            )
+            params_j = self.node_heads[j](h_j, parent_vals)
+            loc_j, scale_j = self._node_loc_scale(j, loc, scale)
+            distr_j = self.distr_outputs[j].distribution(
+                params_j, loc=loc_j, scale=scale_j
+            )
+            u_j = abduct_noise(
+                distr=distr_j,
+                observed_value=safe_future_target[:, :, j],
+                observed_mask=obs[:, :, j],
+                num_samples=num_parallel_samples,
+            )
+            u_nodes.append(u_j)
+
+        abducted_noise = torch.stack(u_nodes, dim=-1)
+
+        # Steps 2 & 3: Action + Prediction holding abducted noise fixed
+        return self._rollout(
+            feat_static_cat=feat_static_cat,
+            feat_static_real=feat_static_real,
+            past_time_feat=past_time_feat,
+            past_target=past_target,
+            past_observed_values=past_observed_values,
+            future_time_feat=future_time_feat,
+            future_interventions=future_interventions,
+            abducted_noise=abducted_noise,
+            num_parallel_samples=num_parallel_samples,
+        )
+
+    def forward(
+        self,
+        feat_static_cat: torch.Tensor,
+        feat_static_real: torch.Tensor,
+        past_time_feat: torch.Tensor,
+        past_target: torch.Tensor,
+        past_observed_values: torch.Tensor,
+        future_time_feat: torch.Tensor,
+        future_interventions: Optional[torch.Tensor] = None,
+        future_factual_target: Optional[torch.Tensor] = None,
+        num_parallel_samples: Optional[int] = None,
+    ) -> torch.Tensor:
+        """
+        Produce observational (Level 1), interventional (Level 2), or
+        counterfactual (Level 3) sample forecasts.
+
+        Parameters
+        ----------
+        feat_static_cat
+            Shape ``(B, num_feat_static_cat)``.
+        feat_static_real
+            Shape ``(B, num_feat_static_real)``.
+        past_time_feat
+            Shape ``(B, past_length, num_feat_dynamic_real)``.
+        past_target
+            Shape ``(B, past_length, K)``.
+        past_observed_values
+            Shape ``(B, past_length, K)``.
+        future_time_feat
+            Shape ``(B, prediction_length, num_feat_dynamic_real)``.
+        future_interventions
+            Optional tensor of shape ``(B, prediction_length, K)``. ``NaN``
+            indicates natural/observational sampling; any finite value clamps
+            that node via Pearl's ``do()`` operator and propagates the effect
+            to contemporaneous descendants and future time steps.
+        future_factual_target
+            Optional factual observed horizon of shape
+            ``(B, prediction_length, K)``. When provided and containing
+            finite values, executes Pearl's Level-3 counterfactual algorithm
+            (Abduction -> Action -> Prediction) instead of fresh sampling.
+        num_parallel_samples
+            Number of trajectories to draw per batch element.
+
+        Returns
+        -------
+        torch.Tensor
+            Sample trajectories of shape
+            ``(B, num_parallel_samples, prediction_length, K)``.
+        """
+        if (
+            future_factual_target is not None
+            and not torch.isnan(future_factual_target).all()
+        ):
+            return self.counterfactual(
+                feat_static_cat=feat_static_cat,
+                feat_static_real=feat_static_real,
+                past_time_feat=past_time_feat,
+                past_target=past_target,
+                past_observed_values=past_observed_values,
+                future_time_feat=future_time_feat,
+                future_target=future_factual_target,
+                future_observed_values=None,
+                future_interventions=future_interventions,
+                num_parallel_samples=num_parallel_samples,
+            )
+
+        return self._rollout(
+            feat_static_cat=feat_static_cat,
+            feat_static_real=feat_static_real,
+            past_time_feat=past_time_feat,
+            past_target=past_target,
+            past_observed_values=past_observed_values,
+            future_time_feat=future_time_feat,
+            future_interventions=future_interventions,
+            abducted_noise=None,
+            num_parallel_samples=num_parallel_samples,
         )
 
     def loss(
@@ -836,13 +1070,13 @@ class CausalDAGModel(nn.Module):
             future_target=future_target,
         )
 
-        h, _ = self._run_backbone(
+        h, _ = self._run_transformer(
             lags=lags,
             time_feat=time_feat,
             base_static=base_static,
             log_abs_loc=log_abs_loc,
             log_scale=log_scale,
-            state=None,
+            kv_cache=None,
         )
 
         context_target = take_last(

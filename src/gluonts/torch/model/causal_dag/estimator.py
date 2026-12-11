@@ -48,10 +48,13 @@ from gluonts.transform import (
     VstackFeatures,
 )
 
-from .backbone import CausalTransformerConfig, TemporalBackboneConfig
 from .dag import CausalDAG, NodeRef
 from .lightning_module import CausalDAGLightningModule
-from .transform import INTERVENTIONS_FIELD, EnsureInterventions
+from .transform import (
+    FACTUAL_TARGET_FIELD,
+    INTERVENTIONS_FIELD,
+    EnsureInterventions,
+)
 
 CORE_INPUT_NAMES = [
     "feat_static_cat",
@@ -62,7 +65,10 @@ CORE_INPUT_NAMES = [
     "future_time_feat",
 ]
 
-PREDICTION_INPUT_NAMES = CORE_INPUT_NAMES + ["future_interventions"]
+PREDICTION_INPUT_NAMES = CORE_INPUT_NAMES + [
+    "future_interventions",
+    "future_factual_target",
+]
 
 TRAINING_INPUT_NAMES = CORE_INPUT_NAMES + [
     "future_target",
@@ -76,10 +82,10 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
     (``CausalDAGModel``) over a ``K``-node ``CausalDAG``.
 
     Models an arbitrary temporal causal DAG over multivariate targets of
-    shape ``(K, T)``, defaults to a pre-norm Causal Transformer backbone with
-    RoPE and KV-caching (with an optional LSTM/GRU backbone), and supports
-    Pearl's ``do()`` interventions at inference time for "what-if"
-    forecasting.
+    shape ``(K, T)`` with a pre-norm Causal Transformer (RoPE and KV-caching)
+    and per-node probabilistic structural heads, supporting observational
+    forecasting, Pearl's ``do()`` interventions, and Level-3 counterfactuals
+    at inference time.
 
     Parameters
     ----------
@@ -91,12 +97,29 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         ``CausalDAG`` defining the ``K`` endogenous variables and their
         contemporaneous (and optional lagged) causal edges.
     context_length
-        Number of steps to unroll the backbone before predicting
+        Number of past time steps used as context before predicting
         (default: ``prediction_length``).
-    backbone
-        Pluggable ``TemporalBackboneConfig``. Defaults to
-        ``CausalTransformerConfig()``. Pass ``RNNBackboneConfig(...)`` to use
-        an LSTM/GRU backbone.
+    d_model
+        Embedding / hidden width of the ``CausalTransformer`` (default: ``64``).
+    nhead
+        Number of attention heads (default: ``4``).
+    num_layers
+        Number of causal transformer blocks (default: ``2``).
+    dim_feedforward
+        Hidden width of the transformer feed-forward sublayer
+        (default: ``128``).
+    dropout
+        Dropout rate applied inside the transformer (default: ``0.1``).
+    activation
+        Feed-forward activation: ``"gelu"``, ``"relu"``, or ``"silu"``
+        (default: ``"gelu"``).
+    use_rope
+        Whether to use Rotary Positional Embeddings instead of sinusoidal
+        positional encodings (default: ``True``).
+    rope_base
+        Base wavelength for RoPE frequencies (default: ``10000.0``).
+    max_seq_len
+        Maximum sequence / KV-cache length (default: ``2048``).
     distr_outputs
         Single ``DistributionOutput`` shared by all nodes or a list of ``K``
         per-node ``DistributionOutput`` instances (default: ``StudentTOutput()``).
@@ -162,7 +185,15 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         prediction_length: int,
         dag: CausalDAG,
         context_length: Optional[int] = None,
-        backbone: Optional[TemporalBackboneConfig] = None,
+        d_model: int = 64,
+        nhead: int = 4,
+        num_layers: int = 2,
+        dim_feedforward: int = 128,
+        dropout: float = 0.1,
+        activation: str = "gelu",
+        use_rope: bool = True,
+        rope_base: float = 10000.0,
+        max_seq_len: int = 2048,
         distr_outputs: Optional[
             Union[
                 DistributionOutput,
@@ -218,9 +249,15 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         self.context_length = (
             context_length if context_length is not None else prediction_length
         )
-        self.backbone = (
-            backbone if backbone is not None else CausalTransformerConfig()
-        )
+        self.d_model = d_model
+        self.nhead = nhead
+        self.num_layers = num_layers
+        self.dim_feedforward = dim_feedforward
+        self.dropout = dropout
+        self.activation = activation
+        self.use_rope = use_rope
+        self.rope_base = rope_base
+        self.max_seq_len = max_seq_len
         self.distr_outputs: List[DistributionOutput] = (
             [StudentTOutput() for _ in range(dag.num_nodes)]
             if distr_outputs is None
@@ -390,7 +427,7 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
 
         ts_fields = [FieldName.FEAT_TIME, FieldName.OBSERVED_VALUES]
         if mode == "test":
-            ts_fields.append(INTERVENTIONS_FIELD)
+            ts_fields.extend([INTERVENTIONS_FIELD, FACTUAL_TARGET_FIELD])
 
         return InstanceSplitter(
             target_field=FieldName.TARGET,
@@ -458,7 +495,15 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
                 "num_feat_static_cat": max(1, self.num_feat_static_cat),
                 "cardinality": self.cardinality,
                 "embedding_dimension": self.embedding_dimension,
-                "backbone": self.backbone,
+                "d_model": self.d_model,
+                "nhead": self.nhead,
+                "num_layers": self.num_layers,
+                "dim_feedforward": self.dim_feedforward,
+                "dropout": self.dropout,
+                "activation": self.activation,
+                "use_rope": self.use_rope,
+                "rope_base": self.rope_base,
+                "max_seq_len": self.max_seq_len,
                 "distr_outputs": self.distr_outputs,
                 "scaling": self.scaling,
                 "default_scale": self.default_scale,
@@ -481,12 +526,20 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
             num_nodes=self.dag.num_nodes,
             prediction_length=self.prediction_length,
             lead_time=self.lead_time,
+            field=INTERVENTIONS_FIELD,
+        )
+        ensure_factual_target = EnsureInterventions(
+            num_nodes=self.dag.num_nodes,
+            prediction_length=self.prediction_length,
+            lead_time=self.lead_time,
+            field=FACTUAL_TARGET_FIELD,
         )
         prediction_splitter = self._create_instance_splitter(module, "test")
 
         return PyTorchPredictor(
             input_transform=transformation
             + ensure_interventions
+            + ensure_factual_target
             + prediction_splitter,
             input_names=PREDICTION_INPUT_NAMES,
             prediction_net=module,

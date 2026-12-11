@@ -53,7 +53,6 @@ from gluonts.torch.distributions import (
 )
 from gluonts.torch.model.causal_dag import (
     CausalDAG,
-    CausalTransformerConfig,
     do,
 )
 
@@ -479,13 +478,11 @@ def main() -> None:
             prediction_length=prediction_length,
             context_length=16,
             dag=dag,
-            backbone=CausalTransformerConfig(
-                d_model=32,
-                nhead=4,
-                num_layers=2,
-                dim_feedforward=64,
-                dropout=0.0,
-            ),
+            d_model=32,
+            nhead=4,
+            num_layers=2,
+            dim_feedforward=64,
+            dropout=0.0,
             distr_outputs={
                 "demand": NormalOutput(),
                 "price": GammaOutput(),

@@ -11,7 +11,7 @@
 # express or implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-from typing import Dict, List, Optional, Sequence, Type, Union
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Type, Union
 
 import numpy as np
 
@@ -23,6 +23,7 @@ from gluonts.transform import MapTransformation, SimpleTransformation
 from .dag import CausalDAG, NodeRef
 
 INTERVENTIONS_FIELD = "interventions"
+FACTUAL_TARGET_FIELD = "factual_target"
 
 
 class EnsureInterventions(MapTransformation):
@@ -277,6 +278,143 @@ def do(
         field=field,
     )
     return transform.apply(dataset, is_train=False)
+
+
+class ExtractFactualTarget(SimpleTransformation):
+    """
+    Splits the trailing ``prediction_length`` steps of a full multivariate
+    ``target`` array of shape ``(K, T + lead_time + H)`` into:
+
+    * ``target`` of shape ``(K, T)`` (past history), and
+    * ``factual_target`` of shape ``(K, H)`` (realized factual horizon for
+      Pearl Level-3 counterfactual abduction).
+
+    If ``factual_target`` is already present on a ``DataEntry``, the entry is
+    returned unchanged.
+    """
+
+    @validated()
+    def __init__(
+        self,
+        prediction_length: int,
+        lead_time: int = 0,
+        target_field: str = FieldName.TARGET,
+        output_field: str = FACTUAL_TARGET_FIELD,
+        dtype: Type = np.float32,
+    ) -> None:
+        self.prediction_length = prediction_length
+        self.lead_time = lead_time
+        self.target_field = target_field
+        self.output_field = output_field
+        self.dtype = dtype
+
+    def transform(self, data: DataEntry) -> DataEntry:
+        if self.output_field in data and data[self.output_field] is not None:
+            return data
+
+        target = np.asarray(data[self.target_field], dtype=self.dtype)
+        if target.ndim != 2:
+            raise ValueError(
+                f"Expected `{self.target_field}` to be 2D (K, T), "
+                f"got shape {target.shape}."
+            )
+        tail_len = self.lead_time + self.prediction_length
+        if target.shape[1] <= tail_len:
+            raise ValueError(
+                f"`{self.target_field}` length ({target.shape[1]}) must be "
+                f"greater than lead_time + prediction_length ({tail_len})."
+            )
+
+        data[self.output_field] = target[:, -self.prediction_length :].copy()
+        data[self.target_field] = target[:, :-tail_len].copy()
+        return data
+
+
+class _UnpackSplitPairs:
+    """
+    Lightweight iterable adapter that accepts either standard ``DataEntry``
+    dicts or ``(input_entry, label_entry)`` tuples produced by
+    ``gluonts.dataset.split.split(...).generate_instances(...)``.
+    """
+
+    def __init__(
+        self,
+        dataset: Union[Dataset, Iterable[Tuple[DataEntry, DataEntry]]],
+        factual_field: str = FACTUAL_TARGET_FIELD,
+        target_field: str = FieldName.TARGET,
+    ) -> None:
+        self._dataset = dataset
+        self._factual_field = factual_field
+        self._target_field = target_field
+
+    def __iter__(self):
+        for item in self._dataset:
+            if isinstance(item, tuple) and len(item) == 2:
+                inp, label = item
+                entry = dict(inp)
+                entry[self._factual_field] = np.asarray(
+                    label[self._target_field], dtype=np.float32
+                )
+                yield entry
+            else:
+                yield item
+
+
+def counterfactual(
+    dataset: Union[Dataset, Iterable[Tuple[DataEntry, DataEntry]]],
+    interventions: Optional[
+        Dict[NodeRef, Union[float, int, Sequence[float], np.ndarray]]
+    ],
+    prediction_length: int,
+    dag: Optional[CausalDAG] = None,
+    num_nodes: Optional[int] = None,
+    lead_time: int = 0,
+    interventions_field: str = INTERVENTIONS_FIELD,
+    factual_field: str = FACTUAL_TARGET_FIELD,
+) -> Dataset:
+    """
+    Prepare a dataset for Pearl Level-3 counterfactual forecasting
+    (**Abduction -> Action -> Prediction**) with ``CausalDAGEstimator``'s
+    predictor.
+
+    Accepts any of:
+
+    * A GluonTS dataset of full series whose ``target`` has length
+      ``T + lead_time + prediction_length`` (the trailing horizon is extracted
+      as the factual outcome for abduction).
+    * An iterable of ``(input_entry, label_entry)`` tuples from
+      ``gluonts.dataset.split.split(...).generate_instances(...)``.
+    * Entries that already include a ``factual_target`` array of shape
+      ``(K, prediction_length)``.
+
+    Examples
+    --------
+    >>> cf_ds = counterfactual(
+    ...     test_pairs,
+    ...     {"price": 1.70},
+    ...     prediction_length=4,
+    ...     dag=dag,
+    ... )
+    >>> cf_forecasts = list(predictor.predict(cf_ds))
+    """
+    unpacked: Dataset = _UnpackSplitPairs(dataset, factual_field=factual_field)  # type: ignore[assignment]
+    tx: SimpleTransformation = ExtractFactualTarget(
+        prediction_length=prediction_length,
+        lead_time=lead_time,
+        output_field=factual_field,
+    )
+    prepared = tx.apply(unpacked, is_train=False)
+
+    if interventions:
+        return do(
+            prepared,
+            interventions=interventions,
+            prediction_length=prediction_length,
+            dag=dag,
+            num_nodes=num_nodes,
+            field=interventions_field,
+        )
+    return prepared
 
 
 class StackCausalFields(SimpleTransformation):

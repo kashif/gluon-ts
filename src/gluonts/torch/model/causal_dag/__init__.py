@@ -11,25 +11,22 @@
 # express or implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-from .backbone import (
-    CausalTransformerBackbone,
-    CausalTransformerConfig,
-    RNNBackbone,
-    RNNBackboneConfig,
-    TemporalBackbone,
-    TemporalBackboneConfig,
-)
+from .counterfactual import abduct_noise, predict_from_noise
 from .dag import CausalDAG
 from .estimator import CausalDAGEstimator
 from .lightning_module import CausalDAGLightningModule
 from .module import CausalDAGModel
 from .transform import (
+    FACTUAL_TARGET_FIELD,
     INTERVENTIONS_FIELD,
     ApplyInterventions,
     EnsureInterventions,
+    ExtractFactualTarget,
     StackCausalFields,
+    counterfactual,
     do,
 )
+from .transformer import CausalTransformer
 
 __all__ = [
     "ApplyInterventions",
@@ -37,14 +34,14 @@ __all__ = [
     "CausalDAGEstimator",
     "CausalDAGLightningModule",
     "CausalDAGModel",
-    "CausalTransformerBackbone",
-    "CausalTransformerConfig",
+    "CausalTransformer",
     "EnsureInterventions",
+    "ExtractFactualTarget",
+    "FACTUAL_TARGET_FIELD",
     "INTERVENTIONS_FIELD",
-    "RNNBackbone",
-    "RNNBackboneConfig",
     "StackCausalFields",
-    "TemporalBackbone",
-    "TemporalBackboneConfig",
+    "abduct_noise",
+    "counterfactual",
     "do",
+    "predict_from_noise",
 ]
