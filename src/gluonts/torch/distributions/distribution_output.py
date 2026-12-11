@@ -17,6 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch.distributions import (
+    Bernoulli,
     Beta,
     Distribution,
     Gamma,
@@ -207,6 +208,33 @@ class PoissonOutput(DistributionOutput):
             rate *= scale
 
         return Poisson(rate=rate)
+
+    @property
+    def event_shape(self) -> Tuple:
+        return ()
+
+
+class BernoulliOutput(DistributionOutput):
+    args_dim: Dict[str, int] = {"logits": 1}
+    distr_cls: type = Bernoulli
+
+    @classmethod
+    def domain_map(cls, logits: torch.Tensor):  # type: ignore
+        return (logits.squeeze(-1),)
+
+    def _base_distribution(self, distr_args) -> Distribution:
+        (logits,) = distr_args
+        return self.distr_cls(logits=logits)
+
+    # Overwrites the parent class method. We cannot scale using the affine
+    # transformation since Bernoulli samples are binary in {0, 1}.
+    def distribution(
+        self,
+        distr_args,
+        loc: Optional[torch.Tensor] = None,
+        scale: Optional[torch.Tensor] = None,
+    ) -> Distribution:
+        return self._base_distribution(distr_args)
 
     @property
     def event_shape(self) -> Tuple:

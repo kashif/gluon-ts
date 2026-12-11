@@ -15,6 +15,7 @@ from .affine_transformed import AffineTransformed
 from .binned_uniforms import BinnedUniforms, BinnedUniformsOutput
 from .discrete_distribution import DiscreteDistribution
 from .distribution_output import (
+    BernoulliOutput,
     BetaOutput,
     DistributionOutput,
     GammaOutput,
@@ -41,6 +42,7 @@ from .truncated_normal import TruncatedNormal, TruncatedNormalOutput
 
 __all__ = [
     "AffineTransformed",
+    "BernoulliOutput",
     "BetaOutput",
     "BinnedUniforms",
     "BinnedUniformsOutput",
