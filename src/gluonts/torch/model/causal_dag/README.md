@@ -18,16 +18,23 @@ When there is a **time-varying confounder** $Z_t$ — such as underlying demand 
 ```
 
 * Historically, retailers raise prices $C_t$ when demand $Z_t$ is high ($Z_t \to C_t$, positive correlation), and high demand drives high sales ($Z_t \to Y_t$, positive).
-* Holding demand $Z_t$ fixed, raising prices **reduces** sales ($C_t \to Y_t$, **negative** true causal effect $\beta < 0$).
-* Because future $Z_{T+k}$ is **not known in advance**, a conditional model $p(Y_t \mid Y_{<t}, C_{\le t})$ cannot condition on $Z_{T+k}$. Instead, observing a high price $C_{T+k}$ acts as evidence that unobserved demand $Z_{T+k}$ must be high (opening the backdoor path $C_t \leftarrow Z_t \to Y_t$):
+* In the synthetic example, higher prices reduce sales at fixed demand and history.
+* The price-only forecaster can use a high price as evidence of strong demand through the backdoor path $C_t \leftarrow Z_t \to Y_t$. The causal model observes demand during training and simulates it during forecasting.
+
+For a linear illustration, suppose sales have price coefficient $\beta < 0$,
+demand coefficient $\gamma > 0$, and a residual uncorrelated with price at
+fixed history $\mathcal H$. The regression slope when demand is omitted is
 
 $$
-\frac{\partial}{\partial c}\,\mathbb{E}[Y_t \mid C_t = c, \mathcal{H}_{t-1}] = \underbrace{\beta_{C \to Y}}_{<\,0} + \underbrace{\beta_{Z \to Y} \cdot \frac{\mathrm{Cov}(Z_t, C_t \mid \mathcal{H}_{t-1})}{\mathrm{Var}(C_t \mid \mathcal{H}_{t-1})}}_{>\,0}
+b_{\mathrm{price}} = \beta + \gamma
+\frac{\mathrm{Cov}(Z_t,C_t\mid\mathcal H)}
+{\mathrm{Var}(C_t\mid\mathcal H)}.
 $$
 
-When confounding is strong, the second term dominates and **flips the sign** (**Simpson's Paradox**): a conditional model predicts that **raising prices increases sales**!
-
-Additionally, in multi-step settings with treatment-confounder feedback ($Y_{t-1} \to C_t$), non-causal / bidirectional models leak future actions $C_{T+k}$ backwards into earlier steps $Y_T$.
+The second term can reverse the sign of the association. This illustration
+does not impose linearity on the Transformer or its structural heads.
+With feedback from past outcomes to future actions, conditioning on later
+actions can also reveal information about earlier outcomes.
 
 ---
 
@@ -72,12 +79,12 @@ $$
 ```
 
 ### Training (Parallel Teacher Forcing)
-With the `CausalTransformer`, training runs in **parallel across all time steps** using causal self-attention and minimizes the masked joint negative log-likelihood across all $K$ nodes. Each node $j$ has its own structural head and `DistributionOutput` suited to its data type:
+With the `CausalTransformer`, training runs in **parallel across all time steps** using causal self-attention and sums the per-node losses. By default each node contributes its mean negative log-likelihood over valid time steps. Output-specific losses and node weights can change this objective. Each node $j$ has its own structural head and `DistributionOutput` suited to its data type:
 
 | Variable Type | Example | Recommended `DistributionOutput` | Recommended `scaling` |
 | --- | --- | --- | --- |
 | Unbounded continuous | Demand index, temperature | `NormalOutput()` / `StudentTOutput()` | `"std"` |
-| Positive continuous | Price, spend | `GammaOutput()` / `StudentTOutput()` | `"mean"` |
+| Positive continuous | Price, spend | `GammaOutput()` | `"mean"` |
 | Binary action / indicator | Promotion on/off (`{0, 1}`) | `BernoulliOutput()` | `None` |
 | Non-negative counts | Unit sales, clicks | `NegativeBinomialOutput()` / `PoissonOutput()` | `"mean"` or `None` |
 
@@ -93,6 +100,17 @@ future, `model.log_prob` sums the conditional log densities of **all** nodes,
 independent of training weights and any beta weighting on the output heads.
 
 ### Inference: All Three Levels of Pearl's Causal Hierarchy
+
+The user supplies the graph. Without `lag_edges`, every node can use every
+node's history. With `lag_edges`, list the permitted source–destination
+pairs, including self-history where needed. The same graph applies across
+the configured lags.
+
+Causal interpretation requires a valid graph, adequate adjustment for
+confounding, support for the intervention and stable mechanisms at nodes
+left untouched. Replay further assumes each node retains its latent
+conditional rank under intervention. Observational fit alone cannot
+establish this cross-scenario assumption.
 
 Nodes with identical lag parents share a Transformer stream while retaining
 separate distribution heads. For example, ETT needs two streams for seven
@@ -111,7 +129,7 @@ At each forecast step $k = 0, \dots, H-1$, the model steps the causal transforme
 3. **Level 3 — Counterfactual (Abduction → Action → Prediction)** (`predictor.predict(counterfactual(test_pairs, ...))`): given a realized **factual** trajectory $X^{\text{obs}}_{T:T+H}$ (e.g., an unusually busy week), asks what $Y$ would have been on **that exact week** had $C$ been set to $c$:
    - **Abduction**: teacher-forces $(X_{\text{past}}, X^{\text{obs}}_{\text{future}})$ in one parallel pass to recover each node's realized exogenous quantile $u_{T+k, j} = F^{\text{obs}}_{T+k, j}(X^{\text{obs}}_{T+k, j})$ via `cdf` for continuous heads (or posterior samples $u \sim \mathrm{Uniform}(F(x-1), F(x))$ for discrete heads such as `BernoulliOutput`, `PoissonOutput`, `NegativeBinomialOutput`; missing factual entries draw fresh $u \sim \mathrm{Uniform}(0, 1)$).
    - **Action**: clamps intervened nodes via `do()`.
-   - **Prediction**: unrolls forward using $F^{\text{cf}, -1}_{T+k, j}(u_{T+k, j})$ (`icdf`) while holding the abducted shocks $u$ fixed, satisfying Pearl's **counterfactual consistency axiom** ($X^{\text{cf}} = X^{\text{obs}}$ when no intervention is applied).
+   - **Prediction**: unrolls forward using $F^{\text{cf}, -1}_{T+k, j}(u_{T+k, j})$ (`icdf`) while holding the abducted shocks $u$ fixed, aiming to reproduce a fully observed trajectory up to numerical precision ($X^{\text{cf}} = X^{\text{obs}}$ when no intervention is applied).
 
 ---
 
@@ -159,6 +177,7 @@ estimator = CausalDAGEstimator(
     freq="1h",
     prediction_length=12,
     context_length=24,
+    lags_seq=[1, 2, 3],
     dag=dag,
     d_model=64,
     nhead=4,
@@ -191,7 +210,7 @@ low_price_forecasts = list(
     predictor.predict(do(test_data.input, {"price": 10.0}, prediction_length=12, dag=dag))
 )
 
-# 7. Level 3 — True Pearl counterfactual (Abduction -> Action -> Prediction)
+# 7. Level 3 — Model-based counterfactual (Abduction -> Action -> Prediction)
 # Accepts TestData (input, label) pairs from split() or full series of length T + H
 cf_forecasts = list(
     predictor.predict(
@@ -204,6 +223,8 @@ cf_forecasts = list(
     )
 )
 ```
+
+The two price forecasts above use independent draws. The example scripts pair draws for effect estimation as described below.
 
 For datasets with separate 1D fields (e.g., `"control"` and `"target"` keys), use `StackCausalFields(fields=["control", "target"])` together with `CausalDAG.control_target()`.
 
@@ -229,7 +250,7 @@ assumed DAG and fitted mechanisms. Only the simulated retail example has
 known causal effects for comparison.
 
 All five scripts call GluonTS `evaluate_forecasts` for overall and per-node
-median MAE, MASE, and weighted quantile loss at levels 0.1, 0.5 and 0.9.
+MAE and MASE of the predictive median, plus weighted quantile loss averaged over levels 0.1, 0.5 and 0.9.
 MAE combines different physical units in the overall row, so use per-node
 MAE for interpretation. MASE is undefined for zero seasonal error.
 
@@ -247,7 +268,7 @@ They are distinct from prediction intervals for an individual series.
 | **Dominick's Orange Juice** ([script](../../../../../examples/causal_dag/dominicks_oj.py)) | 249 store-brand weekly series: `feat -> price -> logmove`, `feat -> logmove` | `Bernoulli`, `Gamma`, `StudentT` | Overall wQL 0.0871. Compares price slopes with and without adjustment for advertising and simulates joint `do(feat, price)` policies. |
 | **ERCOT Houston Grid** ([script](../../../../../examples/causal_dag/ercot.py)) | 4 years (2015–2018) real power market: `temp_max -> load_peak_gw -> price_mean` (pure mediation + strict `lag_edges`) | `Normal`, `Gamma`, `StudentT` | Overall wQL 0.0411. Mean peak load was 1.69 GW higher at 100°F than at 70°F. The plot compares medians. A simulated 20% load reduction lowered the peak price from $44.97 to $41.81/MWh in the August 5 window. |
 | **M5 Walmart Grocery** ([script](../../../../../examples/causal_dag/m5.py)) | 60 `FOODS_3` items (CA/TX/WI): `snap -> store_traffic -> sales`, `snap -> sales`, `sell_price -> sales` | `Bernoulli`, `Gamma`, `Gamma`, `NegativeBinomial` | Overall wQL 0.1631, sales MAE 8.15 units. Simulated SNAP lift was 10.0% versus a 5.9% observed difference. The no-intervention replay reproduced the observed counts. |
-| **GluonTS `ett_small_1h`** ([script](../../../../../examples/causal_dag/ett.py)) | 7-node physical DAG (`ETTh1` & `ETTh2`): `{HUFL..LULL} -> OT` (strict `lag_edges`) | `StudentT` | Overall wQL 0.0739, oil temperature MAE 1.62°C. The simulated 50% load reduction lowered the June 24 peak from 50.62°C to 42.70°C. |
+| **GluonTS `ett_small_1h`** ([script](../../../../../examples/causal_dag/ett.py)) | ETTh1 and ETTh2. HUFL, MUFL and LUFL point to HULL, MULL and LULL respectively. All six point to OT. | `StudentT` | Overall wQL 0.0739, oil temperature MAE 1.62°C. Halving all six observed ETTh2 load channels lowered the modeled June 24 peak from 50.62°C to 42.70°C. |
 
 1. **Synthetic Simpson's Paradox (Sign Reversal)** — [examples/causal_dag/simpsons_paradox.py](../../../../../examples/causal_dag/simpsons_paradox.py):
 

@@ -47,11 +47,23 @@ Start with the [price effect](plots/simpsons_paradox.png). Compare the pooled
 trend with the trends within demand groups, then check the estimated effect
 against the known effect at each horizon. The [counterfactual comparison](plots/pearl_counterfactual.png)
 shows how much the answer changes when the model can use the observed event
-to infer the shocks that occurred.
+to infer latent shocks under the fitted model.
 
 In [ERCOT](plots/ercot_houston.png), [M5](plots/m5_walmart.png), and
-[ETT](plots/ett.png), “From history” forecasts the intervention before the
-event. “With event data” replays the intervention after observing the event.
-Shaded forecast bands span the 5th to 95th percentiles of simulated outcomes.
+[ETT](plots/ett.png), both curves use the same intervention.
+“From history” samples new shocks given the history and the specified action.
+“With event data” also uses the observed outcomes to infer shocks and reuses
+those shocks when simulating the alternative.
+
+ERCOT sets daily peak load to 80% of the observed load in the selected window.
+ETT halves all six observed load channels for the selected day. These are
+retrospective scenarios because their action paths use future measurements.
+M5 instead sets SNAP to zero throughout the horizon. The highlighted days
+show when SNAP was actually available.
+
+Forecast bands span the 5th to 95th percentiles. In panels that average
+windows or items, each simulated draw is averaged before taking percentiles.
+The band then describes variation in that average.
+
 [Dominick’s](plots/dominicks_oj.png) compares pricing and advertising policies
 against a common baseline of regular price without advertising.
