@@ -27,7 +27,11 @@ from torch.distributions import (
 
 from gluonts.torch.distributions import AffineTransformed
 
-_PROB_EPS = 1e-6
+
+def _open_unit(u: torch.Tensor) -> torch.Tensor:
+    # Keep all interior probabilities, including rare-event intervals.
+    info = torch.finfo(u.dtype)
+    return u.clamp(info.tiny, 1.0 - info.eps / 2)
 
 
 def _unwrap_affine(
@@ -70,7 +74,12 @@ def _base_cdf(base_dist: Distribution, value: torch.Tensor) -> torch.Tensor:
         )
         return torch.as_tensor(res, device=value.device, dtype=value.dtype)
 
-    return base_dist.cdf(value)
+    try:
+        return base_dist.cdf(value)
+    except NotImplementedError as exc:
+        raise NotImplementedError(
+            f"Counterfactual abduction requires a CDF for {type(base_dist).__name__}"
+        ) from exc
 
 
 def _base_icdf(base_dist: Distribution, u: torch.Tensor) -> torch.Tensor:
@@ -79,7 +88,13 @@ def _base_icdf(base_dist: Distribution, u: torch.Tensor) -> torch.Tensor:
     falling back to ``scipy.stats`` for PyTorch distributions whose ``icdf``
     is not natively implemented.
     """
-    u_safe = u.clamp(_PROB_EPS, 1.0 - _PROB_EPS)
+    u_safe = _open_unit(u)
+    # Torch uses erfinv(2*u-1) for these heads. Protect the subtraction
+    # from rounding to -1, even for an exactly zero uniform draw.
+    if isinstance(
+        base_dist, (torch.distributions.Normal, torch.distributions.Laplace)
+    ):
+        u_safe = u_safe.clamp_min(torch.finfo(u.dtype).eps / 2)
 
     if isinstance(base_dist, Gamma):
         res = scipy_stats.gamma.ppf(
@@ -105,9 +120,14 @@ def _base_icdf(base_dist: Distribution, u: torch.Tensor) -> torch.Tensor:
 
     if isinstance(base_dist, Bernoulli):
         probs = base_dist.probs
-        return (u_safe > (1.0 - probs)).to(dtype=u.dtype)
+        return (u_safe > (1.0 - probs.to(u.dtype))).to(dtype=u.dtype)
 
-    return base_dist.icdf(u_safe)
+    try:
+        return base_dist.icdf(u_safe)
+    except NotImplementedError as exc:
+        raise NotImplementedError(
+            f"Quantile sampling requires an inverse CDF for {type(base_dist).__name__}"
+        ) from exc
 
 
 def abduct_noise(
@@ -139,37 +159,35 @@ def abduct_noise(
     base_val = (observed_value - loc) / scale
     mask_rep = observed_mask.repeat_interleave(num_samples, dim=0)
 
-    if isinstance(base_dist, Bernoulli):
-        probs = base_dist.probs
-        p0 = 1.0 - probs
-        is_one = base_val > 0.5
-        low = torch.where(is_one, p0, torch.zeros_like(p0))
-        high = torch.where(is_one, torch.ones_like(p0), p0)
-        low_rep = low.repeat_interleave(num_samples, dim=0)
-        high_rep = high.repeat_interleave(num_samples, dim=0)
-        r = torch.rand_like(low_rep).clamp(_PROB_EPS, 1.0 - _PROB_EPS)
-        u_obs = low_rep + r * (high_rep - low_rep)
-    elif _is_discrete(base_dist):
-        k = base_val.floor().clamp_min(0.0)
-        high = _base_cdf(base_dist, k).clamp(0.0, 1.0)
-        low = torch.where(
-            k >= 1.0,
-            _base_cdf(base_dist, (k - 1.0).clamp_min(0.0)).clamp(0.0, 1.0),
-            torch.zeros_like(high),
+    if _is_discrete(base_dist):
+        # A float32 CDF can round both endpoints to one. Keep count CDFs
+        # and posterior quantiles in double precision where supported.
+        dtype = (
+            torch.float32 if base_val.device.type == "mps" else torch.float64
         )
-        low_rep = low.repeat_interleave(num_samples, dim=0)
-        high_rep = high.repeat_interleave(num_samples, dim=0)
-        r = torch.rand_like(low_rep).clamp(_PROB_EPS, 1.0 - _PROB_EPS)
-        u_obs = (
-            low_rep + r * (high_rep - low_rep).clamp_min(_PROB_EPS)
-        ).clamp(_PROB_EPS, 1.0 - _PROB_EPS)
+        if isinstance(base_dist, Bernoulli):
+            p0 = 1.0 - base_dist.probs.to(dtype)
+            low = torch.where(base_val > 0.5, p0, 0.0)
+            high = torch.where(base_val > 0.5, 1.0, p0)
+        else:
+            k = base_val.to(dtype).floor().clamp_min(0)
+            high = _base_cdf(base_dist, k)
+            low = torch.where(
+                k > 0, _base_cdf(base_dist, (k - 1).clamp_min(0)), 0.0
+            )
+        low = low.repeat_interleave(num_samples, dim=0)
+        high = high.repeat_interleave(num_samples, dim=0)
+        # The inverse CDF assigns the lower endpoint to the preceding atom.
+        draw = torch.lerp(low, high, torch.rand_like(low))
+        u_obs = torch.maximum(draw, torch.nextafter(low, high))
     else:
-        u_det = _base_cdf(base_dist, base_val).clamp(
-            _PROB_EPS, 1.0 - _PROB_EPS
+        u_obs = _base_cdf(base_dist, base_val).repeat_interleave(
+            num_samples, dim=0
         )
-        u_obs = u_det.repeat_interleave(num_samples, dim=0)
 
-    u_fresh = torch.rand_like(u_obs).clamp(_PROB_EPS, 1.0 - _PROB_EPS)
+    u_fresh = torch.rand_like(u_obs)
+    u_obs = _open_unit(u_obs)
+    u_fresh = _open_unit(u_fresh)
     return torch.where(mask_rep > 0.0, u_obs, u_fresh)
 
 

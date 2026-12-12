@@ -1043,3 +1043,188 @@ def test_discrete_abduction_under_changed_probability():
     assert predict_from_noise(changed, noise).mean().item() == pytest.approx(
         0.5, abs=0.04
     )
+
+
+@pytest.mark.parametrize("use_rope", [True, False])
+@pytest.mark.parametrize("window", [3, 32])
+@torch.no_grad()
+def test_shared_cache_matches_independent_future_paths(use_rope, window):
+    """Branch a factual pass into distinct futures without leaking its suffix."""
+    torch.manual_seed(38)
+    model = CausalTransformer(
+        input_size=5,
+        d_model=16,
+        nhead=4,
+        num_layers=2,
+        use_rope=use_rope,
+        max_seq_len=window,
+    ).eval()
+    batch, streams, samples, context, steps = 2, 3, 4, 7, 5
+    factual = torch.randn(batch * streams, context + steps, 5)
+    _, full_cache = model(factual)
+    cache = model.decode_cache(
+        full_cache, context, samples, streams, steps + 1
+    )
+    # The context is a view, independent of the number of branches.
+    for layer, (key, value, _) in zip(cache, full_cache):
+        assert layer.prefix_key.data_ptr() == key.data_ptr()
+        assert layer.prefix_value.data_ptr() == value.data_ptr()
+    prefix = factual[:, :context].reshape(batch, streams, context, 5)
+    prefix = prefix.repeat_interleave(samples, dim=0).flatten(0, 1)
+    future = torch.randn(batch * samples * streams, steps, 5)
+    expected, _ = model(torch.cat([prefix, future], dim=1))
+    for t in range(steps):
+        actual, cache = model(future[:, t : t + 1], kv_cache=cache)
+        torch.testing.assert_close(actual[:, 0], expected[:, context + t])
+
+
+@torch.no_grad()
+def test_shared_lag_streams_preserve_exclusions_and_reuse_factual_pass():
+    torch.manual_seed(128)
+    dag = CausalDAG.from_edges(
+        num_nodes=3,
+        edges=[(0, 2)],
+        lag_edges=[(0, 0), (0, 1), (2, 2)],
+    )
+    model = small_model(dag, scaling=None, distr_outputs=NormalOutput())
+    inputs = model.describe_inputs(batch_size=2).zeros()
+    inputs["past_target"].normal_()
+    inputs["past_observed_values"].fill_(1)
+    factual = model(**inputs, num_parallel_samples=1)[:, 0]
+    action = torch.full_like(factual, float("nan"))
+    action[..., 2] = 8
+    calls = []
+    handle = model.transformer.register_forward_pre_hook(
+        lambda _, args: calls.append(args[0].shape[:2])
+    )
+    try:
+        result = model.counterfactual(
+            **inputs,
+            future_target=factual,
+            future_interventions=action,
+            num_parallel_samples=3,
+        )
+    finally:
+        handle.remove()
+    # Two distinct lag masks. One factual pass, then only new tokens.
+    assert calls == [(4, 9)] + [(12, 1)] * 3
+    torch.testing.assert_close(
+        result[..., :2], factual[:, None, :, :2].expand(-1, 3, -1, -1)
+    )
+    # Exercise the encoder directly through natural sampling as well.
+    torch.manual_seed(55)
+    original = model(**inputs, num_parallel_samples=3)
+    inputs["past_target"][..., 2] += 100
+    torch.manual_seed(55)
+    changed = model(**inputs, num_parallel_samples=3)
+    torch.testing.assert_close(original[..., :2], changed[..., :2])
+    assert not torch.allclose(original[..., 2], changed[..., 2])
+
+
+def test_log_probability_ignores_training_weights_and_beta(mediation_model):
+    reference, inputs = mediation_model
+    weighted = small_model(
+        reference.dag,
+        scaling=None,
+        structural_num_layers=0,
+        distr_outputs=NormalOutput(beta=0.5),
+        node_loss_weights=[0, 2, 3],
+    )
+    weighted.load_state_dict(reference.state_dict())
+    with torch.no_grad():
+        for net in (weighted, reference):
+            net.node_heads[1].args_proj.proj[1].bias.fill_(2)
+    future = torch.linspace(-1, 1, 24).reshape(2, 4, 3)
+    torch.testing.assert_close(
+        weighted.log_prob(**inputs, future_target=future),
+        reference.log_prob(**inputs, future_target=future),
+    )
+
+
+@pytest.mark.parametrize(
+    "weights", [[0, 0], [1, float("nan")], [1, float("inf")], [-1, 2]]
+)
+def test_reject_invalid_training_objective(weights):
+    with pytest.raises(ValueError, match="node_loss_weights"):
+        CausalDAGEstimator(
+            freq="1h",
+            prediction_length=3,
+            dag=CausalDAG.control_target(),
+            node_loss_weights=weights,
+        )
+
+
+def test_missing_parent_excludes_only_incomplete_families(mediation_model):
+    model, inputs = mediation_model
+    future = torch.linspace(-1, 1, 24).reshape(2, 4, 3)
+    observed = torch.ones_like(future)
+    observed[0, 0, 2] = 0  # missing M removes M and Y, leaves X
+    observed[1, 1, 1] = 0  # missing X removes all three terms
+    y, x, m = future.unbind(-1)
+    residuals = torch.stack([y - 3 * m + x, x, m - 2 * x], -1)
+    terms = 0.5 * (residuals.square() + np.log(2 * np.pi))
+    terms[0, 0, [0, 2]] = 0
+    terms[1, 1] = 0
+    for fill in [float("nan"), 1e6]:
+        actual = model.loss(
+            **inputs,
+            future_target=future.masked_fill(observed == 0, fill),
+            future_observed_values=observed,
+            future_only=True,
+            aggregate_by=torch.sum,
+        )
+        torch.testing.assert_close(actual, terms.sum((1, 2)))
+
+
+def test_rare_count_abduction_stays_within_the_observed_atom():
+    from gluonts.torch.model.causal_dag import abduct_noise, predict_from_noise
+
+    # Both probabilities are far smaller than 1e-6, in opposite tails.
+    counts = torch.tensor([[0.0, 12.0]])
+    rate = torch.tensor([[20.0, 1.0]])
+    dist = torch.distributions.Poisson(rate)
+    noise = abduct_noise(dist, counts, torch.ones_like(counts), 512)
+    assert (noise.std(0) > 0).all()
+    replay = predict_from_noise(dist, noise)
+    torch.testing.assert_close(replay.float(), counts.expand_as(replay))
+
+
+def test_lead_time_aligns_validation_and_counterfactual_horizons():
+    dag = CausalDAG.control_target()
+    estimator = CausalDAGEstimator(
+        freq="1h",
+        prediction_length=3,
+        lead_time=2,
+        context_length=4,
+        lags_seq=[1],
+        dag=dag,
+        distr_outputs=NormalOutput(),
+        scaling=None,
+    )
+    module = estimator.create_lightning_module()
+    transform = estimator.create_transformation()
+    entry = {
+        "start": pd.Period("2025-01-01", freq="h"),
+        "target": np.arange(30, dtype=np.float32).reshape(2, 15),
+    }
+    validation = transform + estimator._create_instance_splitter(
+        module, "validation"
+    )
+    window = next(iter(validation.apply([entry], is_train=True)))
+    np.testing.assert_array_equal(
+        window["future_target"], entry["target"][:, -3:].T
+    )
+    np.testing.assert_array_equal(
+        window["past_target"][-1], entry["target"][:, -6]
+    )
+    predictor = estimator.create_predictor(transform, module)
+    query = counterfactual(
+        [entry], {"target": [4, 5, 6]}, 3, dag=dag, lead_time=2
+    )
+    forecast = next(predictor.predict(query))
+    assert forecast.start_date == entry["start"] + 12
+    np.testing.assert_array_equal(
+        forecast.samples[..., 1],
+        np.broadcast_to([4, 5, 6], forecast.samples.shape[:2]),
+    )
+    np.testing.assert_array_equal(forecast.samples[:, 0, 0], 12)

@@ -11,7 +11,17 @@
 # express or implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-from typing import Callable, Dict, List, Optional, Tuple, Union
+import math
+from typing import (
+    Callable,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    Union,
+)
 
 import torch
 import torch.nn as nn
@@ -61,7 +71,6 @@ class _StructuralHead(nn.Module):
                 f"`structural_num_layers` must be >= 0, got {num_layers}."
             )
 
-        self.num_parents = num_parents
         self.num_layers = num_layers
         in_features = d_model + num_parents
 
@@ -116,6 +125,31 @@ def _build_scaler(
     if mode == "std":
         return StdScaler(dim=1, keepdim=True)
     return NOPScaler(dim=1, keepdim=True)
+
+
+def resolve_loss_weights(dag: CausalDAG, weights) -> List[float]:
+    resolved = dag.resolve_per_node(
+        1.0 if weights is None else weights,
+        name="node_loss_weights",
+        default=1.0,
+    )
+    if any(not math.isfinite(w) or w < 0 for w in resolved) or not any(
+        resolved
+    ):
+        raise ValueError(
+            "node_loss_weights must be finite and non-negative with at least one positive weight"
+        )
+    return [float(w) for w in resolved]
+
+
+class _Encoding(NamedTuple):
+    hidden: torch.Tensor
+    cache: KVCache
+    static: torch.Tensor
+    log_loc: torch.Tensor
+    log_scale: torch.Tensor
+    loc: torch.Tensor
+    scale: torch.Tensor
 
 
 class CausalDAGModel(nn.Module):
@@ -200,7 +234,8 @@ class CausalDAGModel(nn.Module):
     structural_dropout
         Dropout rate inside structural heads.
     node_loss_weights
-        Optional list of ``K`` non-negative loss weights per node.
+        Finite, non-negative training weights by node, with at least one
+        positive weight. These do not change the joint log probability.
     lags_seq
         List of 1-indexed lag indices (e.g., ``[1, 2, 24]``).
     num_parallel_samples
@@ -213,6 +248,10 @@ class CausalDAGModel(nn.Module):
         Whether to clamp sampled (non-intervened) outputs to be non-negative.
         Can be a single ``bool`` or a list of ``K`` booleans.
     """
+
+    _support: torch.Tensor
+    _lag_mask: torch.Tensor
+    _stream_eye: torch.Tensor
 
     @validated()
     def __init__(
@@ -276,6 +315,8 @@ class CausalDAGModel(nn.Module):
         self.num_feat_dynamic_real = num_feat_dynamic_real
         self.num_feat_static_real = num_feat_static_real
         self.num_feat_static_cat = num_feat_static_cat
+        if num_parallel_samples < 1:
+            raise ValueError("num_parallel_samples must be positive")
         self.num_parallel_samples = num_parallel_samples
         self.use_inverse_cdf = use_inverse_cdf
 
@@ -317,16 +358,15 @@ class CausalDAGModel(nn.Module):
             )
         ]
 
-        # Per-node loss weights
-        if node_loss_weights is None:
-            self._node_loss_weights = [1.0] * self.num_nodes
-        else:
-            resolved_weights = dag.resolve_per_node(
-                node_loss_weights, name="node_loss_weights", default=1.0
-            )
-            if any(w < 0.0 for w in resolved_weights):
-                raise ValueError("`node_loss_weights` must be non-negative.")
-            self._node_loss_weights = [float(w) for w in resolved_weights]
+        self._node_loss_weights = resolve_loss_weights(dag, node_loss_weights)
+        self.register_buffer(
+            "_support",
+            torch.tensor(
+                [d.value_in_support for d in self.distr_outputs],
+                dtype=torch.float32,
+            ),
+            persistent=False,
+        )
 
         # Lags (convert 1-indexed lags to 0-indexed shifted lags for lagged_sequence_values)
         raw_lags = (
@@ -340,7 +380,6 @@ class CausalDAGModel(nn.Module):
                 f"got {raw_lags}."
             )
         self.lags_seq = [l - 1 for l in raw_lags]
-        self.past_length = self.context_length + max(self.lags_seq)
 
         # Static categorical embedder
         self.embedding_dimension = (
@@ -353,18 +392,22 @@ class CausalDAGModel(nn.Module):
             embedding_dims=self.embedding_dimension,
         )
 
-        # Optional lagged causal mask buffer
-        if self.dag.has_lag_constraints:
-            assert self.dag.lag_adjacency is not None
-            # lag_mask[j, i] = 1 if node i's past can influence node j
-            lag_mask = torch.tensor(
-                self.dag.lag_adjacency, dtype=torch.float32
-            ).transpose(0, 1)  # (K_dst, K_src)
-            self.register_buffer("_lag_mask", lag_mask, persistent=False)
+        # Distinct node heads can share a history encoder when they see
+        # exactly the same lag parents. Keep stream order deterministic.
+        self.num_streams = 1
+        if dag.has_lag_constraints:
+            parents = [
+                tuple(dag.lag_parents(j)) for j in range(self.num_nodes)
+            ]
+            streams = list(dict.fromkeys(parents))
+            self.num_streams = len(streams)
+            self._stream_index = [streams.index(p) for p in parents]
+            mask = [[i in p for i in range(self.num_nodes)] for p in streams]
             self.register_buffer(
-                "_node_eye",
-                torch.eye(self.num_nodes, dtype=torch.float32),
-                persistent=False,
+                "_lag_mask", torch.tensor(mask), persistent=False
+            )
+            self.register_buffer(
+                "_stream_eye", torch.eye(self.num_streams), persistent=False
             )
 
         # Build causal transformer
@@ -416,7 +459,7 @@ class CausalDAGModel(nn.Module):
             + self.num_feat_dynamic_real
         )
         if self.dag.has_lag_constraints:
-            base += self.num_nodes  # one-hot target node indicator
+            base += self.num_streams  # one-hot history stream indicator
         return base
 
     def describe_inputs(self, batch_size: int = 1) -> InputSpec:
@@ -525,37 +568,27 @@ class CausalDAGModel(nn.Module):
             )
             return torch.cat((lags_flat, expanded_static, time_feat), dim=-1)
 
-        # Strict lagged causal graph mode: one masked stream per destination node j.
-        # _lag_mask has shape (K_dst, K_src)
+        groups = self.num_streams
         mask = self._lag_mask.to(dtype=lags.dtype)
-        # (B, K_dst, L, K_src, num_lags)
-        masked_lags = lags.unsqueeze(1) * mask[None, :, None, :, None]
-        masked_lags_flat = masked_lags.reshape(
-            bsz, num_nodes, seq_len, num_nodes * num_lags
+        masked = lags.unsqueeze(1) * mask[None, :, None, :, None]
+        static = torch.cat(
+            (
+                base_static[:, None].expand(-1, groups, -1),
+                log_abs_loc[:, None] * mask,
+                log_scale[:, None] * mask,
+                self._stream_eye.to(dtype=lags.dtype).expand(bsz, -1, -1),
+            ),
+            dim=-1,
         )
-
-        # Mask per-node loc/scale stats too so non-lag-parents cannot leak via scaler
-        masked_loc = log_abs_loc.unsqueeze(1) * mask[None, :, :]  # (B, K, K)
-        masked_scale = log_scale.unsqueeze(1) * mask[None, :, :]  # (B, K, K)
-        exp_base_static = unsqueeze_expand(base_static, dim=1, size=num_nodes)
-        node_eye = (
-            self._node_eye.to(dtype=lags.dtype)
-            .unsqueeze(0)
-            .expand(bsz, -1, -1)
-        )
-        per_node_static = torch.cat(
-            (exp_base_static, masked_loc, masked_scale, node_eye), dim=-1
-        )
-        exp_per_node_static = unsqueeze_expand(
-            per_node_static, dim=2, size=seq_len
-        )
-        exp_time_feat = unsqueeze_expand(time_feat, dim=1, size=num_nodes)
-
-        # (B, K_dst, L, D_in) -> (B * K_dst, L, D_in)
         combined = torch.cat(
-            (masked_lags_flat, exp_per_node_static, exp_time_feat), dim=-1
+            (
+                masked.flatten(-2),
+                static[:, :, None].expand(-1, -1, seq_len, -1),
+                time_feat[:, None].expand(-1, groups, -1, -1),
+            ),
+            dim=-1,
         )
-        return combined.reshape(bsz * num_nodes, seq_len, -1)
+        return combined.flatten(0, 1)
 
     def _run_transformer(
         self,
@@ -576,15 +609,29 @@ class CausalDAGModel(nn.Module):
         )
         h, new_cache = self.transformer(transformer_in, kv_cache=kv_cache)
         if self.dag.has_lag_constraints:
-            h = h.reshape(bsz, self.num_nodes, seq_len, -1)
+            h = h.reshape(bsz, self.num_streams, seq_len, -1)
         return h, new_cache
 
     def _node_hidden(self, h: torch.Tensor, j: int) -> torch.Tensor:
         if self.dag.has_lag_constraints:
-            return h[:, j, :, :]
+            return h[:, self._stream_index[j], :, :]
         return h
 
-    def _prepare_sequence_inputs(
+    def _node_distribution(
+        self,
+        j: int,
+        hidden: torch.Tensor,
+        parents: Optional[torch.Tensor],
+        loc: torch.Tensor,
+        scale: torch.Tensor,
+    ) -> torch.distributions.Distribution:
+        params = self.node_heads[j](self._node_hidden(hidden, j), parents)
+        node_loc, node_scale = self._node_loc_scale(j, loc, scale)
+        return self.distr_outputs[j].distribution(
+            params, loc=node_loc, scale=node_scale
+        )
+
+    def _encode(
         self,
         feat_static_cat: torch.Tensor,
         feat_static_real: torch.Tensor,
@@ -593,15 +640,7 @@ class CausalDAGModel(nn.Module):
         past_observed_values: torch.Tensor,
         future_time_feat: torch.Tensor,
         future_target: Optional[torch.Tensor] = None,
-    ) -> Tuple[
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-        torch.Tensor,
-    ]:
+    ) -> _Encoding:
         context = past_target[:, -self.context_length :, :]
         observed_context = past_observed_values[:, -self.context_length :, :]
 
@@ -640,81 +679,59 @@ class CausalDAGModel(nn.Module):
             loc=loc,
             scale=scale,
         )
-        return (
-            lags,
-            time_feat,
-            base_static,
-            log_abs_loc,
-            log_scale,
-            loc,
-            scale,
+        hidden, cache = self._run_transformer(
+            lags, time_feat, base_static, log_abs_loc, log_scale
+        )
+        return _Encoding(
+            hidden, cache, base_static, log_abs_loc, log_scale, loc, scale
         )
 
     def _rollout(
         self,
-        feat_static_cat: torch.Tensor,
-        feat_static_real: torch.Tensor,
-        past_time_feat: torch.Tensor,
+        encoding: _Encoding,
         past_target: torch.Tensor,
-        past_observed_values: torch.Tensor,
         future_time_feat: torch.Tensor,
         future_interventions: Optional[torch.Tensor] = None,
-        abducted_noise: Optional[torch.Tensor] = None,
+        abducted_noise: Optional[Sequence[torch.Tensor]] = None,
         num_parallel_samples: Optional[int] = None,
     ) -> torch.Tensor:
         if num_parallel_samples is None:
             num_parallel_samples = self.num_parallel_samples
+        if num_parallel_samples < 1:
+            raise ValueError("num_parallel_samples must be positive")
 
         # Draw once before any parameter-dependent sampling. Rejection
         # samplers otherwise consume different numbers of draws across worlds.
         if self.use_inverse_cdf and abducted_noise is None:
-            abducted_noise = past_target.new_empty(
-                past_target.shape[0] * num_parallel_samples,
-                self.prediction_length,
-                self.num_nodes,
-            ).uniform_()
+            abducted_noise = (
+                past_target.new_empty(
+                    past_target.shape[0] * num_parallel_samples,
+                    self.prediction_length,
+                    self.num_nodes,
+                )
+                .uniform_()
+                .unbind(-1)
+            )
 
-        # Prefill context + first future step (k = 0)
         (
-            lags,
-            time_feat,
+            hidden,
+            cache,
             base_static,
             log_abs_loc,
             log_scale,
             loc,
             scale,
-        ) = self._prepare_sequence_inputs(
-            feat_static_cat=feat_static_cat,
-            feat_static_real=feat_static_real,
-            past_time_feat=past_time_feat,
-            past_target=past_target,
-            past_observed_values=past_observed_values,
-            future_time_feat=future_time_feat[:, :1, :],
-            future_target=None,
-        )
-        h_prefix, kv_cache = self._run_transformer(
-            lags=lags,
-            time_feat=time_feat,
-            base_static=base_static,
-            log_abs_loc=log_abs_loc,
-            log_scale=log_scale,
-            kv_cache=None,
-        )
-
-        # Extract hidden representation for k = 0 and repeat for parallel sampling
-        if self.dag.has_lag_constraints:
-            h_k = h_prefix[:, :, -1:, :].repeat_interleave(
-                num_parallel_samples, dim=0
-            )
-            group_size = self.num_nodes
-        else:
-            h_k = h_prefix[:, -1:, :].repeat_interleave(
-                num_parallel_samples, dim=0
-            )
-            group_size = 1
-
-        repeated_cache = self.transformer.repeat_kv_cache(
-            kv_cache, num_parallel_samples, group_size=group_size
+        ) = encoding
+        # A teacher-forced encoding also contains factual horizon states.
+        # The first forecast token is the last one shared by all scenarios.
+        prefix = hidden[..., self.context_length - 1 : self.context_length, :]
+        h_k = prefix.repeat_interleave(num_parallel_samples, dim=0)
+        repeated_cache = self.transformer.decode_cache(
+            cache,
+            self.context_length,
+            num_parallel_samples,
+            self.num_streams,
+            self.prediction_length,
         )
         repeated_loc = loc.repeat_interleave(num_parallel_samples, dim=0)
         repeated_scale = scale.repeat_interleave(num_parallel_samples, dim=0)
@@ -730,9 +747,10 @@ class CausalDAGModel(nn.Module):
         repeated_time_feat = future_time_feat.repeat_interleave(
             num_parallel_samples, dim=0
         )
-        repeated_past_scaled = ((past_target - loc) / scale).repeat_interleave(
-            num_parallel_samples, dim=0
-        )
+        # Historical lag values are shared too. Keep only generated
+        # steps per sample instead of concatenating the full past each time.
+        history = (past_target - loc) / scale
+        generated: List[torch.Tensor] = []
 
         repeated_interventions = (
             future_interventions.repeat_interleave(num_parallel_samples, dim=0)
@@ -745,12 +763,17 @@ class CausalDAGModel(nn.Module):
 
         for k in range(self.prediction_length):
             if k > 0:
-                step_lags = lagged_sequence_values(
-                    self.lags_seq,
-                    repeated_past_scaled[:, :-1, :],
-                    repeated_past_scaled[:, -1:, :],
-                    dim=1,
-                )
+                step_lags = torch.stack(
+                    [
+                        generated[k - 1 - lag]
+                        if lag < k
+                        else history[:, k - 1 - lag].repeat_interleave(
+                            num_parallel_samples, 0
+                        )
+                        for lag in self.lags_seq
+                    ],
+                    dim=-1,
+                ).unsqueeze(1)
                 h_k, repeated_cache = self._run_transformer(
                     lags=step_lags,
                     time_feat=repeated_time_feat[:, k : k + 1, :],
@@ -766,7 +789,6 @@ class CausalDAGModel(nn.Module):
             ] * self.num_nodes
 
             for j in topo_order:
-                h_j = self._node_hidden(h_k, j)  # (B * S, 1, d_model)
                 parents_j = self.dag.parents(j)
                 parent_vals = (
                     torch.cat(
@@ -777,17 +799,13 @@ class CausalDAGModel(nn.Module):
                     else None
                 )
 
-                params_j = self.node_heads[j](h_j, parent_vals)
-                loc_j, scale_j = self._node_loc_scale(
-                    j, repeated_loc, repeated_scale
-                )
-                distr_j = self.distr_outputs[j].distribution(
-                    params_j, loc=loc_j, scale=scale_j
+                distr_j = self._node_distribution(
+                    j, h_k, parent_vals, repeated_loc, repeated_scale
                 )
                 if abducted_noise is not None:
                     sample_j = predict_from_noise(
-                        distr_j, abducted_noise[:, k : k + 1, j]
-                    )
+                        distr_j, abducted_noise[j][:, k : k + 1]
+                    ).to(past_target.dtype)
                 else:
                     sample_j = distr_j.sample()  # (B * S, 1)
 
@@ -811,15 +829,14 @@ class CausalDAGModel(nn.Module):
             x_k_raw = torch.cat(raw_nodes, dim=-1)  # type: ignore[arg-type]
             x_k_scaled = torch.cat(scaled_nodes, dim=-1)  # type: ignore[arg-type]
             future_samples.append(x_k_raw)
-            repeated_past_scaled = torch.cat(
-                (repeated_past_scaled, x_k_scaled), dim=1
-            )
+            generated.append(x_k_scaled.squeeze(1))
 
         samples = torch.cat(future_samples, dim=1)
         return samples.reshape(
             -1, num_parallel_samples, self.prediction_length, self.num_nodes
         )
 
+    @torch.no_grad()
     def counterfactual(
         self,
         feat_static_cat: torch.Tensor,
@@ -882,6 +899,8 @@ class CausalDAGModel(nn.Module):
         """
         if num_parallel_samples is None:
             num_parallel_samples = self.num_parallel_samples
+        if num_parallel_samples < 1:
+            raise ValueError("num_parallel_samples must be positive")
 
         if future_observed_values is None:
             obs = (~torch.isnan(future_target)).to(dtype=future_target.dtype)
@@ -890,62 +909,27 @@ class CausalDAGModel(nn.Module):
                 dtype=future_target.dtype
             )
 
-        # Replace unobserved factual entries with per-node support values
-        safe_nodes = []
-        for j in range(self.num_nodes):
-            val_j = future_target[:, :, j]
-            obs_j = obs[:, :, j]
-            safe_j = torch.where(
-                obs_j > 0.0,
-                val_j,
-                torch.full_like(val_j, self.distr_outputs[j].value_in_support),
-            )
-            safe_nodes.append(safe_j.unsqueeze(-1))
-        safe_future_target = torch.cat(safe_nodes, dim=-1)
+        safe_future_target = torch.where(obs > 0, future_target, self._support)
 
-        # Step 1: Abduction via a single parallel teacher-forced pass
-        (
-            lags,
-            time_feat,
-            base_static,
-            log_abs_loc,
-            log_scale,
-            loc,
-            scale,
-        ) = self._prepare_sequence_inputs(
-            feat_static_cat=feat_static_cat,
-            feat_static_real=feat_static_real,
-            past_time_feat=past_time_feat,
-            past_target=past_target,
-            past_observed_values=past_observed_values,
-            future_time_feat=future_time_feat,
-            future_target=safe_future_target,
+        encoding = self._encode(
+            feat_static_cat,
+            feat_static_real,
+            past_time_feat,
+            past_target,
+            past_observed_values,
+            future_time_feat,
+            safe_future_target,
         )
-        h_full, _ = self._run_transformer(
-            lags=lags,
-            time_feat=time_feat,
-            base_static=base_static,
-            log_abs_loc=log_abs_loc,
-            log_scale=log_scale,
-            kv_cache=None,
-        )
-        if self.dag.has_lag_constraints:
-            h_future = h_full[:, :, -self.prediction_length :, :]
-        else:
-            h_future = h_full[:, -self.prediction_length :, :]
-
-        scaled_factual = (safe_future_target - loc) / scale
+        h_future = encoding.hidden[..., -self.prediction_length :, :]
+        scaled_factual = (safe_future_target - encoding.loc) / encoding.scale
         u_nodes: List[torch.Tensor] = []
         for j in range(self.num_nodes):
-            h_j = self._node_hidden(h_future, j)
             parents_j = self.dag.parents(j)
             parent_vals = (
                 scaled_factual[:, :, parents_j] if parents_j else None
             )
-            params_j = self.node_heads[j](h_j, parent_vals)
-            loc_j, scale_j = self._node_loc_scale(j, loc, scale)
-            distr_j = self.distr_outputs[j].distribution(
-                params_j, loc=loc_j, scale=scale_j
+            distr_j = self._node_distribution(
+                j, h_future, parent_vals, encoding.loc, encoding.scale
             )
             u_j = abduct_noise(
                 distr=distr_j,
@@ -954,8 +938,6 @@ class CausalDAGModel(nn.Module):
                 num_samples=num_parallel_samples,
             )
             u_nodes.append(u_j)
-
-        abducted_noise = torch.stack(u_nodes, dim=-1)
 
         # Replay unaffected observations exactly. Tail probabilities can
         # saturate, so even an unchanged distribution may lose the factual
@@ -980,19 +962,17 @@ class CausalDAGModel(nn.Module):
             affected, future_interventions, future_target
         )
 
-        # Steps 2 & 3: Action + Prediction holding abducted noise fixed
+        # Reuse the context already encoded in the factual pass.
         return self._rollout(
-            feat_static_cat=feat_static_cat,
-            feat_static_real=feat_static_real,
-            past_time_feat=past_time_feat,
+            encoding=encoding,
             past_target=past_target,
-            past_observed_values=past_observed_values,
             future_time_feat=future_time_feat,
             future_interventions=future_interventions,
-            abducted_noise=abducted_noise,
+            abducted_noise=u_nodes,
             num_parallel_samples=num_parallel_samples,
         )
 
+    @torch.no_grad()
     def forward(
         self,
         feat_static_cat: torch.Tensor,
@@ -1059,12 +1039,17 @@ class CausalDAGModel(nn.Module):
                 num_parallel_samples=num_parallel_samples,
             )
 
+        encoding = self._encode(
+            feat_static_cat,
+            feat_static_real,
+            past_time_feat,
+            past_target,
+            past_observed_values,
+            future_time_feat[:, :1],
+        )
         return self._rollout(
-            feat_static_cat=feat_static_cat,
-            feat_static_real=feat_static_real,
-            past_time_feat=past_time_feat,
+            encoding=encoding,
             past_target=past_target,
-            past_observed_values=past_observed_values,
             future_time_feat=future_time_feat,
             future_interventions=future_interventions,
             abducted_noise=None,
@@ -1084,39 +1069,52 @@ class CausalDAGModel(nn.Module):
         future_only: bool = False,
         aggregate_by: Callable = torch.mean,
     ) -> torch.Tensor:
-        """
-        Compute the joint negative log-likelihood over the temporal causal DAG
-        using teacher forcing.
-
-        Returns a 1D tensor of shape ``(B,)``.
-        """
-        (
-            lags,
-            time_feat,
-            base_static,
-            log_abs_loc,
-            log_scale,
-            loc,
-            scale,
-        ) = self._prepare_sequence_inputs(
-            feat_static_cat=feat_static_cat,
-            feat_static_real=feat_static_real,
-            past_time_feat=past_time_feat,
-            past_target=past_target,
-            past_observed_values=past_observed_values,
-            future_time_feat=future_time_feat,
-            future_target=future_target,
+        """Weighted training objective, excluding incomplete local families."""
+        return self._score(
+            feat_static_cat,
+            feat_static_real,
+            past_time_feat,
+            past_target,
+            past_observed_values,
+            future_time_feat,
+            future_target,
+            future_observed_values,
+            future_only,
+            aggregate_by,
+            likelihood=False,
         )
 
-        h, _ = self._run_transformer(
-            lags=lags,
-            time_feat=time_feat,
-            base_static=base_static,
-            log_abs_loc=log_abs_loc,
-            log_scale=log_scale,
-            kv_cache=None,
+    def _score(
+        self,
+        feat_static_cat: torch.Tensor,
+        feat_static_real: torch.Tensor,
+        past_time_feat: torch.Tensor,
+        past_target: torch.Tensor,
+        past_observed_values: torch.Tensor,
+        future_time_feat: torch.Tensor,
+        future_target: torch.Tensor,
+        future_observed_values: torch.Tensor,
+        future_only: bool = False,
+        aggregate_by: Callable = torch.mean,
+        *,
+        likelihood: bool,
+    ) -> torch.Tensor:
+        if aggregate_by not in (torch.sum, torch.mean):
+            raise ValueError("aggregate_by must be torch.sum or torch.mean")
+        # Masked placeholders must not become teacher-forced future lags.
+        future_target = torch.where(
+            future_observed_values > 0, future_target, self._support
         )
-
+        encoding = self._encode(
+            feat_static_cat,
+            feat_static_real,
+            past_time_feat,
+            past_target,
+            past_observed_values,
+            future_time_feat,
+            future_target,
+        )
+        h, loc, scale = encoding.hidden, encoding.loc, encoding.scale
         context_target = take_last(
             past_target, dim=1, num=self.context_length - 1
         )
@@ -1130,10 +1128,7 @@ class CausalDAGModel(nn.Module):
         scaled_target_seq = (target_seq - loc) / scale
 
         if future_only:
-            if self.dag.has_lag_constraints:
-                h = h[:, :, -self.prediction_length :, :]
-            else:
-                h = h[:, -self.prediction_length :, :]
+            h = h[..., -self.prediction_length :, :]
             target_seq = target_seq[:, -self.prediction_length :, :]
             observed_seq = observed_seq[:, -self.prediction_length :, :]
             scaled_target_seq = scaled_target_seq[
@@ -1142,33 +1137,40 @@ class CausalDAGModel(nn.Module):
 
         total_loss: Optional[torch.Tensor] = None
         for j in range(self.num_nodes):
-            weight_j = self._node_loss_weights[j]
+            weight_j = 1.0 if likelihood else self._node_loss_weights[j]
             if weight_j == 0.0:
                 continue
 
-            h_j = self._node_hidden(h, j)
             parents_j = self.dag.parents(j)
             parent_vals = (
                 scaled_target_seq[:, :, parents_j] if parents_j else None
             )
 
-            params_j = self.node_heads[j](h_j, parent_vals)
             obs_j = observed_seq[:, :, j]
-            raw_target_j = target_seq[:, :, j]
+            if parents_j:
+                # A conditional density needs each of its current parents.
+                # Other families at the same time can still be scored.
+                obs_j = obs_j * (observed_seq[:, :, parents_j] > 0).all(-1)
             safe_target_j = torch.where(
-                obs_j > 0,
-                raw_target_j,
-                torch.full_like(
-                    raw_target_j, self.distr_outputs[j].value_in_support
-                ),
+                obs_j > 0, target_seq[:, :, j], self._support[j]
             )
-            loc_j, scale_j = self._node_loc_scale(j, loc, scale)
-            node_nll = self.distr_outputs[j].loss(
-                target=safe_target_j,
-                distr_args=params_j,
-                loc=loc_j,
-                scale=scale_j,
-            )
+            if likelihood:
+                # Training losses may include beta weighting or other scores.
+                distribution = self._node_distribution(
+                    j, h, parent_vals, loc, scale
+                )
+                node_nll = -distribution.log_prob(safe_target_j)
+            else:
+                params = self.node_heads[j](
+                    self._node_hidden(h, j), parent_vals
+                )
+                loc_j, scale_j = self._node_loc_scale(j, loc, scale)
+                node_nll = self.distr_outputs[j].loss(
+                    target=safe_target_j,
+                    distr_args=params,
+                    loc=loc_j,
+                    scale=scale_j,
+                )
 
             if aggregate_by is torch.sum:
                 masked_nll = torch.where(
@@ -1202,7 +1204,8 @@ class CausalDAGModel(nn.Module):
         Compute the exact joint log-probability of ``future_target`` under
         the temporal causal DAG.
         """
-        return -self.loss(
+        return -self._score(
+            likelihood=True,
             feat_static_cat=feat_static_cat,
             feat_static_real=feat_static_real,
             past_time_feat=past_time_feat,

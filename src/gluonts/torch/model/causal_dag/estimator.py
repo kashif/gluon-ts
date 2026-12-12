@@ -50,6 +50,7 @@ from gluonts.transform import (
 
 from .dag import CausalDAG, NodeRef
 from .lightning_module import CausalDAGLightningModule
+from .module import resolve_loss_weights
 from .transform import (
     FACTUAL_TARGET_FIELD,
     INTERVENTIONS_FIELD,
@@ -136,7 +137,8 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
     structural_dropout
         Dropout rate inside structural heads.
     node_loss_weights
-        Optional list of ``K`` non-negative loss weights per node.
+        Finite, non-negative training weights by node, with at least one
+        positive weight. These do not change the joint log probability.
     lags_seq
         List of 1-indexed lag indices.
     time_features
@@ -238,6 +240,8 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         lead_time: int = 0,
         use_inverse_cdf: bool = False,
     ) -> None:
+        if lead_time < 0:
+            raise ValueError("lead_time must be non-negative")
         default_trainer_kwargs = {
             "max_epochs": 100,
             "gradient_clip_val": 10.0,
@@ -275,13 +279,7 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         self.structural_hidden_dim = structural_hidden_dim
         self.structural_num_layers = structural_num_layers
         self.structural_dropout = structural_dropout
-        self.node_loss_weights: Optional[List[float]] = (
-            None
-            if node_loss_weights is None
-            else dag.resolve_per_node(
-                node_loss_weights, name="node_loss_weights", default=1.0
-            )
-        )
+        self.node_loss_weights = resolve_loss_weights(dag, node_loss_weights)
         self.lags_seq = (
             lags_seq
             if lags_seq is not None
@@ -324,10 +322,10 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         )
 
         self.train_sampler = train_sampler or ExpectedNumInstanceSampler(
-            num_instances=1.0, min_future=prediction_length
+            num_instances=1.0, min_future=prediction_length + lead_time
         )
         self.validation_sampler = validation_sampler or ValidationSplitSampler(
-            min_future=prediction_length
+            min_future=prediction_length + lead_time
         )
 
     @classmethod

@@ -12,41 +12,85 @@
 # permissions and limitations under the License.
 
 import math
-from typing import List, Optional, Tuple
+from typing import List, Optional, Tuple, Union
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-KVCache = List[Tuple[torch.Tensor, torch.Tensor, int]]
+
+class _DecodeCache:
+    """One read-only prefix per item/stream, one suffix per trajectory."""
+
+    def __init__(self, key, value, samples, groups, horizon):
+        self.prefix_key = key
+        self.prefix_value = value
+        self.groups = groups
+        self.samples = samples
+        self.length = 0
+        rows, heads, _, dim = key.shape
+        shape = (rows * samples, heads, horizon - 1, dim)
+        self.keys = key.new_empty(shape)
+        self.values = value.new_empty(shape)
+
+    @property
+    def position(self):
+        return self.prefix_key.size(2) + self.length
+
+    def attend(self, q, k, v, window):
+        # Decode order is (item, sample, stream). Treat samples as queries
+        # against the same prefix, without broadcasting the keys or values.
+        rows, heads, _, dim = q.shape
+        groups, samples = self.groups, self.samples
+        batch = rows // (samples * groups)
+
+        def grouped(x):
+            return (
+                x.reshape(batch, samples, groups, heads, -1)
+                .permute(0, 2, 3, 1, 4)
+                .reshape(batch * groups, heads, samples, -1)
+            )
+
+        def flat(x):
+            return (
+                x.reshape(batch, groups, heads, samples, -1)
+                .permute(0, 3, 1, 2, 4)
+                .reshape(rows, heads, 1, -1)
+            )
+
+        # Once the window is full, replace the oldest slot. Keys already
+        # encode positions, so attention is invariant to a joint permutation.
+        slot = self.length % window
+        self.keys[:, :, slot : slot + 1] = k
+        self.values[:, :, slot : slot + 1] = v
+        self.length += 1
+        keys = self.keys[:, :, : self.length]
+        values = self.values[:, :, : self.length]
+        suffix = q @ keys.transpose(-2, -1)
+        keep = window - keys.size(2)
+        scale = dim**-0.5
+        if keep == 0:
+            return (suffix * scale).softmax(-1) @ values
+
+        prefix = grouped(q) @ self.prefix_key[:, :, -keep:].transpose(-2, -1)
+        # A single normalization across both pieces is essential.
+        scores = torch.cat((flat(prefix), suffix), dim=-1)
+        weights = (scores * scale).softmax(-1)
+        left, right = weights.split([prefix.size(-1), keys.size(2)], dim=-1)
+        return (
+            flat(grouped(left) @ self.prefix_value[:, :, -keep:])
+            + right @ values
+        )
 
 
-def _repeat_batch_tensor(
-    tensor: torch.Tensor,
-    repeats: int,
-    group_size: int = 1,
-) -> torch.Tensor:
-    """
-    Repeat a tensor along batch dim ``0`` by ``repeats``.
+LayerCache = Union[Tuple[torch.Tensor, torch.Tensor, int], _DecodeCache]
+KVCache = List[LayerCache]
 
-    When ``group_size > 1``, ``tensor.shape[0]`` is assumed to be
-    ``B * group_size`` (e.g. ``B * K`` node streams), and repetition is
-    performed at the batch-item granularity so the resulting layout is
-    ``(B * repeats * group_size)`` ordered as ``(b, s, g)``.
-    """
-    if repeats == 1:
-        return tensor
-    if group_size == 1:
-        return tensor.repeat_interleave(repeats, dim=0)
 
-    shape = list(tensor.shape)
-    total = shape[0]
-    assert total % group_size == 0
-    batch_size = total // group_size
-    expanded = tensor.reshape(
-        batch_size, group_size, *shape[1:]
-    ).repeat_interleave(repeats, dim=0)
-    return expanded.reshape(batch_size * repeats * group_size, *shape[1:])
+def _offset(cache):
+    if cache is None:
+        return 0
+    return cache.position if isinstance(cache, _DecodeCache) else cache[2]
 
 
 def _get_activation(name: str) -> nn.Module:
@@ -78,6 +122,8 @@ def _apply_rotary_pos_emb(
 
 
 class _CausalSelfAttention(nn.Module):
+    inv_freq: torch.Tensor
+
     def __init__(
         self,
         d_model: int,
@@ -93,7 +139,6 @@ class _CausalSelfAttention(nn.Module):
         self.head_dim = d_model // nhead
         self.dropout = dropout
         self.use_rope = use_rope
-        self.rope_base = rope_base
         self.max_seq_len = max_seq_len
 
         self.qkv_proj = nn.Linear(d_model, 3 * d_model)
@@ -128,8 +173,8 @@ class _CausalSelfAttention(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
-    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, int]]:
+        kv_cache: Optional[LayerCache] = None,
+    ) -> Tuple[torch.Tensor, LayerCache]:
         bsz, seq_len, _ = x.shape
         qkv = self.qkv_proj(x).reshape(
             bsz, seq_len, 3, self.nhead, self.head_dim
@@ -139,7 +184,7 @@ class _CausalSelfAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        pos_offset = 0 if kv_cache is None else kv_cache[2]
+        pos_offset = _offset(kv_cache)
         if self.use_rope:
             cos, sin = self._rotary_cos_sin(
                 seq_len=seq_len,
@@ -150,20 +195,29 @@ class _CausalSelfAttention(nn.Module):
             q = _apply_rotary_pos_emb(q, cos, sin)
             k = _apply_rotary_pos_emb(k, cos, sin)
 
+        if isinstance(kv_cache, _DecodeCache):
+            if seq_len != 1:
+                raise ValueError(
+                    "A branched cache decodes one token at a time"
+                )
+            out = kv_cache.attend(q, k, v, self.max_seq_len)
+            out = out.transpose(1, 2).reshape(bsz, 1, self.d_model)
+            return self.out_proj(out), kv_cache
+
         if kv_cache is not None:
             past_k, past_v, _ = kv_cache
             k = torch.cat((past_k, k), dim=2)
             v = torch.cat((past_v, v), dim=2)
-            if k.shape[2] > self.max_seq_len:
-                k = k[:, :, -self.max_seq_len :, :]
-                v = v[:, :, -self.max_seq_len :, :]
-
+        # A multi-token chunk needs the left context of its first query,
+        # even if those keys are evicted by its final query.
+        if seq_len == 1:
+            k = k[:, :, -self.max_seq_len :]
+            v = v[:, :, -self.max_seq_len :]
         new_cache = (k, v, pos_offset + seq_len)
-
-        past_len = k.shape[2] - seq_len
+        past_len = k.size(2) - seq_len
         dropout_p = self.dropout if self.training else 0.0
 
-        if past_len == 0:
+        if past_len == 0 and seq_len <= self.max_seq_len:
             attn_out = F.scaled_dot_product_attention(
                 q, k, v, dropout_p=dropout_p, is_causal=True
             )
@@ -174,7 +228,7 @@ class _CausalSelfAttention(nn.Module):
         else:
             q_pos = torch.arange(seq_len, device=x.device)[:, None] + past_len
             k_pos = torch.arange(k.shape[2], device=x.device)[None, :]
-            attn_mask = k_pos <= q_pos
+            attn_mask = (k_pos <= q_pos) & (k_pos > q_pos - self.max_seq_len)
             attn_out = F.scaled_dot_product_attention(
                 q,
                 k,
@@ -222,8 +276,8 @@ class _CausalTransformerBlock(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        kv_cache: Optional[Tuple[torch.Tensor, torch.Tensor, int]] = None,
-    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor, int]]:
+        kv_cache: Optional[LayerCache] = None,
+    ) -> Tuple[torch.Tensor, LayerCache]:
         attn_out, new_cache = self.attn(self.norm1(x), kv_cache=kv_cache)
         x = x + attn_out
         x = x + self.ffn(self.norm2(x))
@@ -236,6 +290,8 @@ class CausalTransformer(nn.Module):
     (RoPE) (or optional sinusoidal positional encoding) and KV-caching for
     fast autoregressive rollouts.
     """
+
+    pos_emb: torch.Tensor
 
     def __init__(
         self,
@@ -251,6 +307,8 @@ class CausalTransformer(nn.Module):
         max_seq_len: int = 2048,
     ) -> None:
         super().__init__()
+        if max_seq_len < 1:
+            raise ValueError("max_seq_len must be positive")
         if d_model % nhead != 0:
             raise ValueError(
                 f"`d_model` ({d_model}) must be divisible by `nhead` ({nhead})."
@@ -262,8 +320,6 @@ class CausalTransformer(nn.Module):
                 f"got {head_dim} (d_model={d_model}, nhead={nhead})."
             )
 
-        self.input_size = input_size
-        self.d_model = d_model
         self.use_rope = use_rope
         self.max_seq_len = max_seq_len
 
@@ -312,7 +368,7 @@ class CausalTransformer(nn.Module):
     ) -> Tuple[torch.Tensor, KVCache]:
         h = self.input_proj(x)
         if not self.use_rope:
-            offset = 0 if kv_cache is None else kv_cache[0][2]
+            offset = _offset(kv_cache[0]) if kv_cache else 0
             seq_len = h.shape[1]
             if offset + seq_len > self.max_seq_len:
                 positions = (
@@ -334,17 +390,27 @@ class CausalTransformer(nn.Module):
         h = self.final_norm(h)
         return h, new_cache
 
-    @staticmethod
-    def repeat_kv_cache(
-        kv_cache: KVCache,
-        repeats: int,
-        group_size: int = 1,
+    def decode_cache(
+        self,
+        cache: KVCache,
+        context: int,
+        samples: int,
+        groups: int,
+        horizon: int,
     ) -> KVCache:
-        return [
-            (
-                _repeat_batch_tensor(k, repeats, group_size=group_size),
-                _repeat_batch_tensor(v, repeats, group_size=group_size),
-                pos_offset,
+        # Teacher forcing includes factual future tokens. Only the first
+        # context tokens can be shared with an intervened trajectory.
+        result: KVCache = []
+        for layer in cache:
+            assert isinstance(layer, tuple)
+            key, value, _ = layer
+            result.append(
+                _DecodeCache(
+                    key[:, :, :context],
+                    value[:, :, :context],
+                    samples,
+                    groups,
+                    min(horizon, self.max_seq_len + 1),
+                )
             )
-            for k, v, pos_offset in kv_cache
-        ]
+        return result

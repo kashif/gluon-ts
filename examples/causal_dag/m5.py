@@ -43,7 +43,7 @@ Dataset:
 
 Demonstrates all three levels of Pearl's Causal Hierarchy using GluonTS's
 ``PandasDataset.from_long_dataframe``, ``split``, ``TestData``,
-``evaluate_forecasts``, ``SampleForecast.copy_dim().plot()``, ``do()``, and
+``evaluate_forecasts``, ``SampleForecast.copy_dim()``, ``do()``, and
 ``counterfactual()`` (including exact discrete ``NegativeBinomial`` and
 ``Bernoulli`` posterior noise abduction).
 """
@@ -55,13 +55,15 @@ import tempfile
 import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
-import torch
 
+from evaluation import (
+    evaluate_observations,
+    paired_forecasts,
+    report_effect,
+)
 from gluonts.dataset.pandas import PandasDataset
 from gluonts.dataset.repository import get_download_path
 from gluonts.dataset.split import split
-from gluonts.ev.metrics import MAE, MeanWeightedSumQuantileLoss
-from gluonts.model.evaluation import evaluate_forecasts
 from gluonts.model.forecast import SampleForecast
 from gluonts.time_feature import day_of_week, month_of_year
 from gluonts.torch import CausalDAGEstimator
@@ -75,12 +77,6 @@ from gluonts.torch.model.causal_dag import (
     counterfactual,
     do,
 )
-
-
-def _seed_all(seed: int) -> None:
-    pl.seed_everything(seed, workers=False)
-    if torch.backends.mps.is_available():
-        torch.mps.manual_seed(seed)
 
 
 def load_m5_causal_panel(
@@ -130,10 +126,9 @@ def load_m5_causal_panel(
     train_prices = prices[prices["wm_yr_wk"].isin(train_weeks)]
     p_stats = (
         train_prices.groupby(["store_id", "item_id"])["sell_price"]
-        .agg(["nunique", "min", "mean", "std", "count"])
+        .agg(["nunique", "min", "count"])
         .reset_index()
     )
-    p_stats["cv"] = p_stats["std"] / p_stats["mean"]
     cand = (
         foods[["id", "item_id", "store_id", "state_id", "mean_sales"]]
         .merge(p_stats, on=["store_id", "item_id"])
@@ -155,7 +150,6 @@ def load_m5_causal_panel(
     foods_by_id = foods.set_index("id")
     frames = []
     emp_snap_lifts = []
-    emp_traffic_corr = []
 
     for row in cand.itertuples():
         y_arr = foods_by_id.loc[row.id, use_d_cols].to_numpy(dtype=np.float32)
@@ -176,7 +170,6 @@ def load_m5_causal_panel(
         snap_off = y_arr[snap_arr == 0.0].mean()
         if snap_off > 0:
             emp_snap_lifts.append((snap_on - snap_off) / snap_off)
-        emp_traffic_corr.append(float(np.corrcoef(traffic_arr, y_arr)[0, 1]))
 
         frames.append(
             pd.DataFrame(
@@ -205,7 +198,6 @@ def load_m5_causal_panel(
         "emp_snap_pos_frac": float(
             np.mean(np.array(emp_snap_lifts) > 0) * 100.0
         ),
-        "emp_traffic_corr": float(np.mean(emp_traffic_corr)),
     }
     return panel, benchmarks
 
@@ -216,6 +208,7 @@ def plot_m5_results(
     emp_snap_pct: float,
     model_snap_pct: float,
     model_traffic_pct: float,
+    traffic_means: tuple[float, float],
     cf_item_id: str,
     cf_obs_sales: pd.Series,
     cf_l2_fcst: SampleForecast,
@@ -223,123 +216,112 @@ def plot_m5_results(
     cf_snap_days: np.ndarray,
     output_path: Path,
 ) -> None:
-    import matplotlib.dates as mdates
-    import matplotlib.pyplot as plt
+    from plotting import (
+        BLUE,
+        GRAY,
+        INK,
+        ORANGE,
+        TEAL,
+        band,
+        heading,
+        legend,
+        panels,
+        save,
+    )
 
-    fig, axes = plt.subplots(1, 3, figsize=(18.0, 5.0), dpi=150)
+    fig, (sales, lift, traffic, event) = panels(
+        "How do SNAP benefits and store activity affect sales?",
+        "Walmart M5   /   Food sales over 28 days. The model uses nonfood sales as a proxy for store activity.",
+        "The observed SNAP gap compares different days. The simulated gap compares the same days under two benefit policies.",
+    )
     days = np.arange(1, snap_on_samples.shape[1] + 1)
+    heading(
+        sales,
+        "What if benefits were available every day?",
+        "Median and 90% band for average sales across items",
+    )
+    band(sales, days, snap_on_samples, BLUE, "Every day")
+    band(sales, days, snap_off_samples, ORANGE, "No days")
+    sales.set_ylabel("Daily units per item")
+    legend(sales)
 
-    # Panel 1: Level-2 SNAP Policy with 50% & 90% Quantile Bands
-    ax = axes[0]
-    for samples, color, ls, marker, label in [
-        (snap_on_samples, "#0072B2", "-", "o", "do(SNAP = 1) [50%/90% PI]"),
-        (snap_off_samples, "#D55E00", "--", "s", "do(SNAP = 0) [50%/90% PI]"),
+    heading(
+        lift,
+        "How large is the SNAP sales gap?",
+        "Observed association and simulated policy effect",
+    )
+    heading(
+        traffic,
+        "What if store activity doubled?",
+        f"Modeled sales change   {model_traffic_pct:+.1f}%",
+    )
+    for ax, labels, values, colors, unit in [
+        (
+            lift,
+            ["Observed", "Simulated"],
+            [emp_snap_pct, model_snap_pct],
+            [GRAY, BLUE],
+            "%",
+        ),
+        (
+            traffic,
+            ["0.7× usual activity", "1.4× usual activity"],
+            traffic_means,
+            [ORANGE, BLUE],
+            "",
+        ),
     ]:
-        med = np.median(samples, axis=0)
-        q25, q75 = np.quantile(samples, [0.25, 0.75], axis=0)
-        q05, q95 = np.quantile(samples, [0.05, 0.95], axis=0)
-        ax.plot(
-            days,
-            med,
-            color=color,
-            linestyle=ls,
-            linewidth=2.2,
-            marker=marker,
-            markersize=4,
-            label=label,
+        bars = ax.bar(labels, values, width=0.53, color=colors)
+        ax.bar_label(
+            bars,
+            labels=[f"{v:.1f}{unit}" for v in values],
+            padding=5,
+            color=INK,
+            weight="bold",
+            fontsize=12,
         )
-        ax.fill_between(days, q25, q75, color=color, alpha=0.18)
-        ax.fill_between(days, q05, q95, color=color, alpha=0.07)
-    ax.set_title(
-        "1. Level-2 SNAP Policy: do(SNAP=1) vs do(SNAP=0)", fontsize=11
-    )
-    ax.set_xlabel("Forecast Horizon Day")
-    ax.set_ylabel("Predicted Unit Sales / Item / Day")
-    ax.legend(fontsize=8.0, loc="upper left", frameon=True)
-    ax.grid(alpha=0.25)
+        ax.margins(y=0.22, x=0.18)
+        ax.axhline(0, color=GRAY, lw=1)
+    lift.set_ylabel("Sales change (%)")
+    traffic.set_ylabel("Daily units per item")
 
-    # Panel 2: Causal Lift Summary (SNAP & Store Traffic)
-    ax = axes[1]
-    labels = [
-        "Empirical\nSNAP Lift",
-        "CausalDAG\ndo(SNAP=1 vs 0)",
-        "CausalDAG\ndo(Traffic 1.4x vs 0.7x)",
-    ]
-    vals = [emp_snap_pct, model_snap_pct, model_traffic_pct]
-    colors = ["#92c5de", "#2ca02c", "#1f77b4"]
-    bars = ax.bar(
-        range(len(labels)), vals, color=colors, alpha=0.9, width=0.55
+    heading(
+        event,
+        "What if this item had no SNAP days?",
+        f"{cf_item_id.removesuffix('_validation')}   /   Shading marks observed SNAP days",
     )
-    ax.axhline(0.0, color="#333333", linewidth=0.9)
-    ax.set_ylim(0.0, max(vals) * 1.15)
-    ax.set_xticks(range(len(labels)))
-    ax.set_xticklabels(labels, fontsize=8.8)
-    ax.set_ylabel("Sales Lift (%)")
-    ax.set_title("2. Real-World M5 Causal Effects (% Sales Lift)", fontsize=11)
-    for bar, val in zip(bars, vals):
-        ax.text(
-            bar.get_x() + bar.get_width() / 2,
-            val + max(vals) * 0.02,
-            f"{val:+.1f}%",
-            ha="center",
-            va="bottom",
-            fontsize=9,
-            fontweight="bold",
-        )
-    ax.grid(axis="y", alpha=0.25)
-
-    # Panel 3: GluonTS SampleForecast.copy_dim().plot() on Discrete NegBin Counts
-    ax = axes[2]
-    dates = cf_obs_sales.index
-    for d_ts, is_snap in zip(dates, cf_snap_days):
-        if is_snap > 0.5:
-            ax.axvspan(
-                d_ts - pd.Timedelta(hours=12),
-                d_ts + pd.Timedelta(hours=12),
-                color="#2ca02c",
-                alpha=0.10,
-            )
-    cf_l2_fcst.copy_dim(3).plot(
-        intervals=(),
-        ax=ax,
-        color="#D55E00",
-        name="Level-2 do(SNAP=0) [median]",
+    for day, snap in zip(days, cf_snap_days):
+        if snap > 0.5:
+            event.axvspan(day - 0.5, day + 0.5, color=BLUE, alpha=0.10, lw=0)
+    event.plot(
+        days,
+        cf_obs_sales.to_numpy(),
+        color=INK,
+        lw=2,
+        marker=".",
+        label="Observed",
     )
-    cf_l3_fcst.copy_dim(3).plot(
-        intervals=(),
-        ax=ax,
-        color="#0072B2",
-        name="Level-3 CF do(SNAP=0) [median]",
+    event.plot(
+        days,
+        cf_l2_fcst.copy_dim(3).median,
+        color=ORANGE,
+        lw=2,
+        label="From history",
     )
-    ax.plot(
-        dates,
-        cf_obs_sales.values,
-        color="#111111",
-        linewidth=2.1,
-        marker="o",
-        markersize=4,
-        label="Observed Sales (shaded = SNAP)",
-        zorder=5,
+    event.plot(
+        days,
+        cf_l3_fcst.copy_dim(3).median,
+        color=TEAL,
+        ls="--",
+        lw=2.3,
+        label="With event data",
     )
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
-    ax.xaxis.set_major_locator(mdates.DayLocator(interval=6))
-    short_id = cf_item_id.replace("_validation", "")
-    ax.set_title(f"3. Level-3 Discrete CF ({short_id})", fontsize=11)
-    ax.set_xlabel("Date")
-    ax.set_ylabel("Daily Unit Sales (Counts)")
-    ax.legend(fontsize=7.4, loc="upper right", frameon=True)
-    ax.grid(alpha=0.25)
-
-    fig.suptitle(
-        "M5 Walmart Grocery Panel: Heterogeneous Causal DAG (Bernoulli + Gamma + NegativeBinomial)",
-        fontsize=13,
-        fontweight="bold",
-        y=1.01,
-    )
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, bbox_inches="tight")
-    plt.close(fig)
+    event.set_ylabel("Units sold")
+    legend(event, columns=3)
+    for ax in (sales, event):
+        ax.set_xticks([1, 7, 14, 21, 28])
+        ax.set_xlabel("Forecast day")
+    save(fig, output_path)
 
 
 def main() -> None:
@@ -362,11 +344,11 @@ def main() -> None:
         "--output-plot",
         type=Path,
         default=None,
-        help="Optional path to save a 3-panel matplotlib comparison plot (PNG).",
+        help="Optional path to save a four-panel matplotlib comparison plot (PNG).",
     )
     args = parser.parse_args()
 
-    _seed_all(42)
+    pl.seed_everything(42, workers=False)
 
     freq = "1D"
     prediction_length = 28
@@ -425,6 +407,7 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         estimator = CausalDAGEstimator(
+            use_inverse_cdf=True,
             freq=freq,
             prediction_length=prediction_length,
             context_length=context_length,
@@ -465,40 +448,17 @@ def main() -> None:
         )
         predictor = estimator.train(train_ds, validation_data=val_ds)
 
-        # 1. Level-1 Observational Evaluation via GluonTS evaluate_forecasts
-        obs_fcsts = list(predictor.predict(test_data.input))
-        metrics = [
-            MAE(),
-            MeanWeightedSumQuantileLoss(quantile_levels=[0.1, 0.5, 0.9]),
-        ]
-        overall_df = evaluate_forecasts(
-            obs_fcsts, test_data=test_data, metrics=metrics, axis=None
-        )
-        per_node_df = evaluate_forecasts(
-            obs_fcsts, test_data=test_data, metrics=metrics, axis=(0, 2)
-        )
+        evaluate_observations(predictor, test_data, dag)
 
         # 2. Level-2 Interventional SNAP Policy: do(snap=1) vs do(snap=0)
-        fcst_snap_on = list(
-            predictor.predict(
-                do(
-                    test_data.input,
-                    {"snap": 1.0},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
+        fcst_snap_on, fcst_snap_off = paired_forecasts(
+            predictor,
+            dag,
+            test_data.input,
+            {"snap": 1.0},
+            {"snap": 0.0},
         )
-        fcst_snap_off = list(
-            predictor.predict(
-                do(
-                    test_data.input,
-                    {"snap": 0.0},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
-        )
+        report_effect("SNAP on sales", fcst_snap_on, fcst_snap_off, 3)
         snap_on_samples = np.mean(
             [f.samples[:, :, 3] for f in fcst_snap_on], axis=0
         )
@@ -515,32 +475,21 @@ def main() -> None:
 
         # Level-2 Store Traffic Surge: do(store_traffic = 1.4x) vs do(0.7x)
         test_pairs = list(test_data)
-        high_traffic_inputs = []
-        low_traffic_inputs = []
-        for inp, _ in test_pairs:
-            base_traffic = float(np.nanmean(inp["target"][1, -28:]))
-            high_traffic_inputs.extend(
-                list(
-                    do(
-                        [inp],
-                        {"store_traffic": 1.4 * base_traffic},
-                        prediction_length=prediction_length,
-                        dag=dag,
-                    )
-                )
-            )
-            low_traffic_inputs.extend(
-                list(
-                    do(
-                        [inp],
-                        {"store_traffic": 0.7 * base_traffic},
-                        prediction_length=prediction_length,
-                        dag=dag,
-                    )
-                )
-            )
-        fcst_hi_traffic = list(predictor.predict(high_traffic_inputs))
-        fcst_lo_traffic = list(predictor.predict(low_traffic_inputs))
+        inputs = [inp for inp, _ in test_pairs]
+
+        def traffic(factor):
+            return [
+                {
+                    "store_traffic": factor
+                    * float(np.nanmean(inp["target"][1, -28:]))
+                }
+                for inp in inputs
+            ]
+
+        fcst_hi_traffic, fcst_lo_traffic = paired_forecasts(
+            predictor, dag, inputs, traffic(1.4), traffic(0.7)
+        )
+        report_effect("Traffic on sales", fcst_hi_traffic, fcst_lo_traffic, 3)
         high_traffic_daily = np.mean(
             [f.mean[:, 3] for f in fcst_hi_traffic], axis=0
         )
@@ -554,27 +503,13 @@ def main() -> None:
         )
 
         # Reverse invariance check: do(sales=50) must not alter store_traffic
-        _seed_all(99)
-        fcst_sales_hi = list(
-            predictor.predict(
-                do(
-                    [inp for inp, _ in test_pairs[:8]],
-                    {"sales": 50.0},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
-        )
-        _seed_all(99)
-        fcst_sales_lo = list(
-            predictor.predict(
-                do(
-                    [inp for inp, _ in test_pairs[:8]],
-                    {"sales": 0.0},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
+        fcst_sales_hi, fcst_sales_lo = paired_forecasts(
+            predictor,
+            dag,
+            inputs[:8],
+            {"sales": 50.0},
+            {"sales": 0.0},
+            seed=99,
         )
         traffic_difference = float(
             np.mean(
@@ -630,21 +565,6 @@ def main() -> None:
         cf_l2_nosnap = cf_l2.mean[:, 3]
         cf_l3_nosnap = cf_l3.mean[:, 3]
 
-    wql_col = "mean_weighted_sum_quantile_loss"
-    print(
-        f"\n=== M5 Walmart Grocery Panel ({benchmarks['num_series']} FOODS_3 series, 28-day horizon) ==="
-    )
-    print(
-        f"Level-1 Observational Overall wQL: {overall_df[wql_col].iloc[0]:.4f}, "
-        f"MAE: {overall_df['MAE[0.5]'].iloc[0]:.4f}"
-    )
-    for idx, name in enumerate(
-        ["snap", "store_traffic", "sell_price", "sales"]
-    ):
-        print(
-            f"  Node {name:14s} -> wQL: {per_node_df[wql_col].iloc[idx]:.4f}, "
-            f"MAE: {per_node_df['MAE[0.5]'].iloc[idx]:.4f}"
-        )
     print("\n--- Level-2 Causal Interventions ---")
     print(
         f"  Empirical SNAP lift (in data):      {benchmarks['emp_snap_pct_lift']:+.1f}% "
@@ -688,6 +608,10 @@ def main() -> None:
             emp_snap_pct=benchmarks["emp_snap_pct_lift"],
             model_snap_pct=model_snap_pct,
             model_traffic_pct=model_traffic_pct,
+            traffic_means=(
+                low_traffic_daily.mean(),
+                high_traffic_daily.mean(),
+            ),
             cf_item_id=cf_item_id,
             cf_obs_sales=cf_obs_sales,
             cf_l2_fcst=cf_l2,

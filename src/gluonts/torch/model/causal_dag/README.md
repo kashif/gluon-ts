@@ -68,7 +68,7 @@ $$
                        └───────────────────────────────────────┘
                                          ▲
                 [scaled lags X_{t-L}, log_loc, log_scale, time_feat, static_feat]
-                (per-node masked with _lag_mask + node one-hot if lag_edges set)
+                (one stream per distinct lag-parent set when lag_edges is set)
 ```
 
 ### Training (Parallel Teacher Forcing)
@@ -81,7 +81,28 @@ With the `CausalTransformer`, training runs in **parallel across all time steps*
 | Binary action / indicator | Promotion on/off (`{0, 1}`) | `BernoulliOutput()` | `None` |
 | Non-negative counts | Unit sales, clicks | `NegativeBinomialOutput()` / `PoissonOutput()` | `"mean"` or `None` |
 
+A training term requires an observed child and all its contemporaneous
+parents. Missing entries receive support values for teacher forcing. This is
+an approximation for later lags. The model does not integrate over all
+possible missing histories. A child with an observed parent can still be
+scored when that parent's own conditional term is missing.
+
+`node_loss_weights` controls the training objective. Weights must be finite
+and nonnegative, and at least one must be positive. For a fully observed
+future, `model.log_prob` sums the conditional log densities of **all** nodes,
+independent of training weights and any beta weighting on the output heads.
+
 ### Inference: All Three Levels of Pearl's Causal Hierarchy
+
+Nodes with identical lag parents share a Transformer stream while retaining
+separate distribution heads. For example, ETT needs two streams for seven
+nodes. This changes the input projection for graphs with repeated masks, so
+retrain those models before loading the new architecture.
+
+Each layer stores the context keys and values once per item and stream.
+Parallel trajectories share that prefix and have separate buffers for
+generated tokens. Counterfactuals reuse the context portion of the factual
+pass. Factual future keys and values are excluded from decoding.
 
 At each forecast step $k = 0, \dots, H-1$, the model steps the causal transformer forward (with KV caching) and traverses nodes $j \in \pi$ in topological order:
 
@@ -96,9 +117,13 @@ At each forecast step $k = 0, \dots, H-1$, the model steps the causal transforme
 
 ## Quickstart
 
+For a complete runnable example, start with [synthetic retail](../../../../../examples/causal_dag/simpsons_paradox.py).
+The following snippet assumes an hourly multivariate GluonTS dataset named
+`dataset` with target rows ordered as demand, price, and sales.
+
 ```python
 from gluonts.dataset.split import split
-from gluonts.ev.metrics import MAE, MeanWeightedSumQuantileLoss
+from gluonts.ev.metrics import MAE, MASE, MeanWeightedSumQuantileLoss
 from gluonts.model.evaluation import evaluate_forecasts
 from gluonts.torch.distributions import (
     GammaOutput,
@@ -154,7 +179,7 @@ obs_forecasts = list(predictor.predict(test_data.input))
 metrics_df = evaluate_forecasts(
     obs_forecasts,
     test_data=test_data,
-    metrics=[MAE(), MeanWeightedSumQuantileLoss(quantile_levels=[0.1, 0.5, 0.9])],
+    metrics=[MAE(), MASE(), MeanWeightedSumQuantileLoss(quantile_levels=[0.1, 0.5, 0.9])],
     axis=(0, 2),  # per-node metrics (use axis=None for aggregate)
 )
 
@@ -186,66 +211,68 @@ For datasets with separate 1D fields (e.g., `"control"` and `"target"` keys), us
 
 ## Practical Causal Modeling Guidance
 
-Real-world time series benchmarks highlight four key specification practices when applying `CausalDAGEstimator`:
-
-1. **Avoid calendar collinearity (positivity violations)**: If an intervened variable is nearly deterministic given default `time_features` (e.g., state SNAP benefit days in M5 Walmart are deterministic functions of `day_of_month`), the transformer can attribute the treatment effect to `time_features` instead of the causal parent edge. Pass an explicit `time_features` subset (e.g., `[day_of_week, month_of_year]`) to preserve positivity.
-2. **Use `lag_edges` to block spurious lag proxies and reverse causality**:
-   - In M5 Walmart, allowing lagged `snap -> sales` with `lags_seq=[1, 2, 7, 14, 28]` lets `snap_{t-14}` act as a spurious late-month post-payday calendar proxy; restricting `snap` to act contemporaneously both improved `sales` accuracy and recovered the positive SNAP sales lift (`+9.6%`, closely tracking the empirical `+7.4%` lift).
-   - In physical/economic systems (ERCOT weather, ETTh transformer oil temperature, M5 store-wide foot traffic), omitting reverse edges in `lag_edges` guarantees structural invariance under `do()` across the entire rollout horizon.
-3. **Match temporal resolution to the causal mechanism**: When high-frequency lag-1 autocorrelation dominates a slow physical driver (e.g., hourly ERCOT load has lag-1 autocorrelation `0.87`), aggregating to the timescale of the mechanism (daily peak `temp_max -> load_peak_gw -> price_mean`) cleanly exposes multi-step mediation (`+1.82 GW` mean / `+1.96 GW` Day-14 peak load and `+$2.02/MWh` price under `do(Temp=100°F vs 70°F)`, matching the `+$1.06/MWh per GW` direct load slope).
-4. **Keep `scaling=None` for discrete heads**: Use `scaling=None` for `BernoulliOutput`, `PoissonOutput`, and `NegativeBinomialOutput` so predictions stay on their exact discrete support (`{0, 1}` or `{0, 1, 2, ...}`) and Level-3 counterfactual posterior abduction (`u ~ Uniform(F(x-1), F(x))`) achieves exact consistency (`0.0000` error).
+1. **Check treatment overlap.** Removing calendar features cannot create missing treatment variation. For example, a SNAP schedule determined by the calendar limits which comparisons the data can identify.
+2. **Specify temporal paths explicitly.** Excluding one reverse edge does not rule out indirect paths through other variables. Check the graph across time as well as within each step.
+3. **Match the time scale to the mechanism.** ERCOT models daily peak demand and daily average prices. These results do not identify hourly price responses.
+4. **Use distributions with the right support.** Bernoulli and count heads operate on discrete data. Quantile sampling needs an inverse CDF, and counterfactuals also need a CDF. Discrete posterior draws use the probability mass of the observed count. Extremely small tail masses may still be unresolvable at machine precision.
+5. **Respect the lead time.** With a forecast gap, provide the same `lead_time` to the estimator and the full-series `counterfactual` helper. Interventions cover the forecast horizon after the gap.
 
 ---
 
 ## Examples & Real-World Benchmarks
 
+See the [example guide](../../../../../examples/causal_dag/README.md) for data
+requirements and commands to reproduce all six plots.
+
 The table reports one training run. Real-world interventions depend on the
 assumed DAG and fitted mechanisms. Only the simulated retail example has
-known causal effects for comparison. A nonzero difference between sample
-means can reflect Monte Carlo noise. Even with matched seeds, sampling from
-different conditional distributions can consume different numbers of random
-draws. The structural test in `test_strict_lag_adjacency_structural_zero_effect`
-checks the graph restriction separately.
+known causal effects for comparison.
+
+All five scripts call GluonTS `evaluate_forecasts` for overall and per-node
+median MAE, MASE, and weighted quantile loss at levels 0.1, 0.5 and 0.9.
+MAE combines different physical units in the overall row, so use per-node
+MAE for interpretation. MASE is undefined for zero seasonal error.
+
+For paired comparisons use `use_inverse_cdf=True`, the same seed, and
+identical input order, batch size and sample count for both scenarios.
+The examples report the Monte Carlo standard error of the mean paired
+difference for a fixed fit and fixed windows. This measures simulation
+noise only. It excludes model uncertainty and uncertainty about the DAG.
+Bands around averages describe simulated means across windows or items.
+They are distinct from prediction intervals for an individual series.
 
 | Dataset | Domain & DAG | Per-Node Heads | Key Result |
 | --- | --- | --- | --- |
-| **Synthetic Retail** ([script](../../../../../examples/example_causal_dag_simpsons_paradox.py)) | `demand -> price -> sales`, `demand -> sales` | `Normal`, `Gamma`, `StudentT` | Correct sign at 6/6 horizons vs 0/6 for DeepAR. After 150 epochs with paired sampling for evaluation, mean absolute effect error was 1.92 units. The estimated effect at hour six was −18.34 sales units versus the true −21.41. |
-| **Dominick's Orange Juice** ([script](../../../../../examples/example_causal_dag_dominicks_oj.py)) | 249 store-brand weekly series: `feat -> price -> logmove`, `feat -> logmove` | `Bernoulli`, `Gamma`, `StudentT` | Compares price slopes with and without adjustment for advertising and simulates joint `do(feat, price)` policies. |
-| **ERCOT Houston Grid** ([script](../../../../../examples/example_causal_dag_ercot.py)) | 4 years (2015–2018) real power market: `temp_max -> load_peak_gw -> price_mean` (pure mediation + strict `lag_edges`) | `Normal`, `Gamma`, `StudentT` | Overall wQL 0.0415. The 100°F scenario had 2.12 GW higher peak load than the 70°F scenario. A simulated 20% load reduction lowered the peak price from $44.97 to $40.09/MWh in the August 5 window. |
-| **M5 Walmart Grocery** ([script](../../../../../examples/example_causal_dag_m5.py)) | 60 `FOODS_3` items (CA/TX/WI): `snap -> store_traffic -> sales`, `snap -> sales`, `sell_price -> sales` | `Bernoulli`, `Gamma`, `Gamma`, `NegativeBinomial` | Overall wQL 0.1657, sales MAE 8.40 units. Simulated SNAP lift was 6.1% versus a 5.9% observed difference. The no-intervention replay reproduced the observed counts. |
-| **GluonTS `ett_small_1h`** ([script](../../../../../examples/example_causal_dag_ett.py)) | 7-node physical DAG (`ETTh1` & `ETTh2`): `{HUFL..LULL} -> OT` (strict `lag_edges`) | `StudentT` | Overall wQL 0.0903, oil temperature MAE 2.89°C. The simulated 50% load reduction lowered the June 24 peak from 50.62°C to 44.98°C. |
+| **Synthetic Retail** ([script](../../../../../examples/causal_dag/simpsons_paradox.py)) | `demand -> price -> sales`, `demand -> sales` | `Normal`, `Gamma`, `StudentT` | Correct sign at 6/6 horizons vs 0/6 for DeepAR. After 150 epochs with paired sampling for evaluation, mean absolute effect error was 2.25 units. The estimated effect at hour six was −17.90 sales units versus the true −21.41. |
+| **Dominick's Orange Juice** ([script](../../../../../examples/causal_dag/dominicks_oj.py)) | 249 store-brand weekly series: `feat -> price -> logmove`, `feat -> logmove` | `Bernoulli`, `Gamma`, `StudentT` | Overall wQL 0.0871. Compares price slopes with and without adjustment for advertising and simulates joint `do(feat, price)` policies. |
+| **ERCOT Houston Grid** ([script](../../../../../examples/causal_dag/ercot.py)) | 4 years (2015–2018) real power market: `temp_max -> load_peak_gw -> price_mean` (pure mediation + strict `lag_edges`) | `Normal`, `Gamma`, `StudentT` | Overall wQL 0.0411. Mean peak load was 1.69 GW higher at 100°F than at 70°F. The plot compares medians. A simulated 20% load reduction lowered the peak price from $44.97 to $41.81/MWh in the August 5 window. |
+| **M5 Walmart Grocery** ([script](../../../../../examples/causal_dag/m5.py)) | 60 `FOODS_3` items (CA/TX/WI): `snap -> store_traffic -> sales`, `snap -> sales`, `sell_price -> sales` | `Bernoulli`, `Gamma`, `Gamma`, `NegativeBinomial` | Overall wQL 0.1631, sales MAE 8.15 units. Simulated SNAP lift was 10.0% versus a 5.9% observed difference. The no-intervention replay reproduced the observed counts. |
+| **GluonTS `ett_small_1h`** ([script](../../../../../examples/causal_dag/ett.py)) | 7-node physical DAG (`ETTh1` & `ETTh2`): `{HUFL..LULL} -> OT` (strict `lag_edges`) | `StudentT` | Overall wQL 0.0739, oil temperature MAE 1.62°C. The simulated 50% load reduction lowered the June 24 peak from 50.62°C to 42.70°C. |
 
-1. **Synthetic Simpson's Paradox (Sign Reversal)** — [examples/example_causal_dag_simpsons_paradox.py](../../../../../examples/example_causal_dag_simpsons_paradox.py):
+1. **Synthetic Simpson's Paradox (Sign Reversal)** — [examples/causal_dag/simpsons_paradox.py](../../../../../examples/causal_dag/simpsons_paradox.py):
 
-![Simpson's Paradox: Conditional DeepAR vs Temporal Causal DAG](../../../../../examples/simpsons_paradox_causal_dag.png)
+![Simpson's Paradox: Conditional DeepAR vs Temporal Causal DAG](../../../../../examples/causal_dag/plots/simpsons_paradox.png)
 
-2. **Real-World Dominick's Orange Juice Retail Panel** — [examples/example_causal_dag_dominicks_oj.py](../../../../../examples/example_causal_dag_dominicks_oj.py):
+2. **Real-World Dominick's Orange Juice Retail Panel** — [examples/causal_dag/dominicks_oj.py](../../../../../examples/causal_dag/dominicks_oj.py):
 
-![Dominick's Orange Juice: Real-World Confounding & Policy Decomposition](../../../../../examples/dominicks_oj_causal_dag.png)
+![Dominick's Orange Juice: Real-World Confounding & Policy Decomposition](../../../../../examples/causal_dag/plots/dominicks_oj.png)
 
-3. **Real-World ERCOT Houston Electricity Market** — [examples/example_causal_dag_ercot.py](../../../../../examples/example_causal_dag_ercot.py):
+3. **Real-World ERCOT Houston Electricity Market** — [examples/causal_dag/ercot.py](../../../../../examples/causal_dag/ercot.py):
 
-![ERCOT Houston: Causal Mediation & Demand-Response Counterfactuals](../../../../../examples/ercot_houston_causal_dag.png)
+![ERCOT Houston: Causal Mediation & Demand-Response Counterfactuals](../../../../../examples/causal_dag/plots/ercot_houston.png)
 
-4. **Real-World M5 Walmart Grocery Panel** — [examples/example_causal_dag_m5.py](../../../../../examples/example_causal_dag_m5.py):
+4. **Real-World M5 Walmart Grocery Panel** — [examples/causal_dag/m5.py](../../../../../examples/causal_dag/m5.py):
 
-![M5 Walmart Grocery: Heterogeneous Causal DAG & Discrete Counterfactuals](../../../../../examples/m5_walmart_causal_dag.png)
+![M5 Walmart Grocery: Heterogeneous Causal DAG & Discrete Counterfactuals](../../../../../examples/causal_dag/plots/m5_walmart.png)
 
-5. **Real-World GluonTS `ett_small_1h` (7-Node Physical Transformer DAG)** — [examples/example_causal_dag_ett.py](../../../../../examples/example_causal_dag_ett.py):
+5. **Real-World GluonTS `ett_small_1h` (7-Node Physical Transformer DAG)** — [examples/causal_dag/ett.py](../../../../../examples/causal_dag/ett.py):
 
-![GluonTS ett_small_1h: Physical Load to Oil Temperature Causal DAG](../../../../../examples/ett_causal_dag.png)
+![GluonTS ett_small_1h: Physical Load to Oil Temperature Causal DAG](../../../../../examples/causal_dag/plots/ett.png)
 
 6. **Level-2 `do()` vs Level-3 Pearl Counterfactuals (Abduction → Action → Prediction)**:
 
 The synthetic example holds demand and sales shocks fixed to calculate the
 true sales trajectory at a price of $20. The intervention uses only history,
 while the counterfactual also uses the observed future to infer those shocks.
-Regenerate both synthetic figures from the repository root with
 
-```sh
-PYTHONPATH=src python examples/example_causal_dag_simpsons_paradox.py \
-    --output-plot examples/simpsons_paradox_causal_dag.png \
-    --counterfactual-plot examples/pearl_counterfactual_causal_dag.png
-```
-
-![Level-2 Interventional do() vs Level-3 Pearl Counterfactuals](../../../../../examples/pearl_counterfactual_causal_dag.png)
+![Level-2 Interventional do() vs Level-3 Pearl Counterfactuals](../../../../../examples/causal_dag/plots/pearl_counterfactual.png)

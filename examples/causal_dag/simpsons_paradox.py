@@ -39,13 +39,13 @@ import tempfile
 import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
-import torch
 
-from gluonts.dataset.split import split
-from gluonts.evaluation import (
-    MultivariateEvaluator,
-    make_evaluation_predictions,
+from evaluation import (
+    evaluate_observations,
+    paired_forecasts,
+    report_effect,
 )
+from gluonts.dataset.split import split
 from gluonts.torch import CausalDAGEstimator, DeepAREstimator
 from gluonts.torch.distributions import (
     GammaOutput,
@@ -55,7 +55,6 @@ from gluonts.torch.distributions import (
 from gluonts.torch.model.causal_dag import (
     CausalDAG,
     counterfactual,
-    do,
 )
 
 
@@ -143,7 +142,6 @@ def true_interventional_ate(
 
 def plot_simpsons_paradox(
     mv_data,
-    mv_test_inputs,
     deepar_high,
     deepar_low,
     causal_high,
@@ -155,219 +153,118 @@ def plot_simpsons_paradox(
     price_high: float,
     output_path: Path,
 ) -> None:
-    """
-    Create a 3-panel matplotlib figure illustrating Simpson's Paradox in the
-    observational data, single-store what-if forecast trajectories, and
-    multi-step Average Treatment Effect (ATE) across the horizon.
-    """
-    import matplotlib.pyplot as plt
-
-    fig, axes = plt.subplots(1, 3, figsize=(16.5, 4.8), dpi=150)
-
-    # ------------------------------------------------------------------
-    # Panel 1: Simpson's Paradox in Observational Data
-    # ------------------------------------------------------------------
-    ax = axes[0]
-    z_all = np.concatenate([e["target"][0] for e in mv_data])
-    c_all = np.concatenate([e["target"][1] for e in mv_data])
-    y_all = np.concatenate([e["target"][2] for e in mv_data])
-
-    # Subsample for crisp scatter display
-    step = max(1, len(z_all) // 1200)
-    sc = ax.scatter(
-        c_all[::step],
-        y_all[::step],
-        c=z_all[::step],
-        cmap="coolwarm",
-        alpha=0.45,
-        s=14,
-        edgecolors="none",
-    )
-    cbar = fig.colorbar(sc, ax=ax, pad=0.02)
-    cbar.set_label("Demand confounder $Z_t$", fontsize=9)
-
-    # Unadjusted OLS fit (positive slope -> Simpson's Paradox!)
-    slope_unadj, intercept_unadj = np.polyfit(c_all, y_all, 1)
-    x_grid = np.linspace(np.percentile(c_all, 2), np.percentile(c_all, 98), 80)
-    ax.plot(
-        x_grid,
-        slope_unadj * x_grid + intercept_unadj,
-        color="#d62728",
-        linestyle="--",
-        linewidth=2.3,
-        label=f"Pooled OLS: {slope_unadj:+.2f} (paradox)",
+    from plotting import (
+        BLUE,
+        GRAY,
+        INK,
+        ORANGE,
+        TEAL,
+        heading,
+        legend,
+        panels,
+        save,
     )
 
-    # Narrow demand strata (holding Z_t approximately constant -> negative slope!)
-    strata_centers = [-2.0, 0.0, 2.0]
-    strata_colors = ["#1f77b4", "#2ca02c", "#9467bd"]
-    for center, color in zip(strata_centers, strata_colors):
-        mask = np.abs(z_all - center) < 0.35
-        if mask.sum() > 20:
-            s_i, b_i = np.polyfit(c_all[mask], y_all[mask], 1)
-            xg = np.linspace(
-                np.percentile(c_all[mask], 5),
-                np.percentile(c_all[mask], 95),
-                40,
-            )
-            ax.plot(
-                xg,
-                s_i * xg + b_i,
-                color=color,
-                linewidth=2.0,
-                label=rf"$Z_t \approx {center:+.0f}$: {s_i:+.2f}",
-            )
+    fig, (pooled, strata, store, effect) = panels(
+        "Why do higher prices appear to increase sales?",
+        f"Simpson’s paradox   /   {len(mv_data)} simulated stores. Strong demand raises both prices and sales.",
+        "The conditional forecast treats price as a clue about demand. The intervention sets the price while letting demand evolve.",
+    )
+    z, price, sales = np.concatenate([e["target"] for e in mv_data], axis=1)
+    slope, intercept = np.polyfit(price, sales, 1)
+    heading(
+        pooled,
+        "What does the sales history suggest?",
+        f"Across all observations   {slope:+.2f} units per dollar",
+    )
+    pooled.scatter(
+        price, sales, color=BLUE, alpha=0.09, s=8, edgecolors="none"
+    )
+    x = np.percentile(price, [1, 99])
+    pooled.plot(x, intercept + slope * x, lw=2.8, color=INK)
+    heading(
+        strata,
+        "What if demand is similar?",
+        "Each line fits a narrow range of demand.",
+    )
+    for center, color, label in [
+        (-2, BLUE, "Low"),
+        (0, TEAL, "Middle"),
+        (2, ORANGE, "High"),
+    ]:
+        mask = np.abs(z - center) < 0.35
+        x, y = price[mask], sales[mask]
+        slope, intercept = np.polyfit(x, y, 1)
+        strata.scatter(x, y, s=9, color=color, alpha=0.23, edgecolors="none")
+        span = np.percentile(x, [2, 98])
+        strata.plot(
+            span,
+            slope * span + intercept,
+            color=color,
+            lw=2.8,
+            label=f"{label}  {slope:+.2f}",
+        )
+    strata.set(xlim=pooled.get_xlim(), ylim=pooled.get_ylim())
+    legend(strata, columns=3, loc="upper center")
+    for ax in (pooled, strata):
+        ax.set(xlabel="Price (USD)", ylabel="Units sold")
 
-    ax.set_title("1. Observational Data: Simpson's Paradox", fontsize=11)
-    ax.set_xlabel("Price ($C_t$)")
-    ax.set_ylabel("Sales ($Y_t$)")
-    ax.legend(fontsize=8, loc="upper left", frameon=True)
-    ax.grid(alpha=0.25)
-
-    # ------------------------------------------------------------------
-    # Panel 2: Single-Store What-If Forecast Trajectories
-    # ------------------------------------------------------------------
-    ax = axes[1]
-    store_idx = 0
-    hist_len = 16
-    past_sales = mv_test_inputs[store_idx]["target"][2, -hist_len:]
-    horizon = len(true_ate)
-    t_past = np.arange(-hist_len + 1, 1)
-    t_fut = np.arange(1, horizon + 1)
-
-    ax.plot(
-        t_past, past_sales, color="#333333", linewidth=1.8, label="Past Sales"
+    hours = np.arange(1, len(true_ate) + 1)
+    heading(
+        store,
+        "How does one store respond?",
+        "Predicted sales at the two prices, averaged across hours",
     )
-    ax.axvline(0.5, color="#888888", linestyle=":", linewidth=1.2)
-
-    # Conditional DeepAR (naive): high price ABOVE low price!
-    da_hi_mean = deepar_high[store_idx].mean
-    da_lo_mean = deepar_low[store_idx].mean
-    ax.plot(
-        t_fut,
-        da_hi_mean,
-        color="#d62728",
-        linestyle="--",
-        marker="^",
-        markersize=5,
-        linewidth=1.8,
-        label=f"DeepAR (Price={price_high:.0f})",
+    for label, values, color in [
+        (
+            "Conditional DeepAR",
+            [deepar_low[0].mean.mean(), deepar_high[0].mean.mean()],
+            ORANGE,
+        ),
+        (
+            "Causal DAG",
+            [
+                causal_low[0].mean[:, 2].mean(),
+                causal_high[0].mean[:, 2].mean(),
+            ],
+            BLUE,
+        ),
+    ]:
+        store.plot([0, 1], values, "o-", color=color, lw=2.6)
+        store.text(
+            1.05, values[1], label, va="center", color=color, weight="bold"
+        )
+    store.set(
+        xticks=[0, 1],
+        xticklabels=[f"${price_low:.0f}", f"${price_high:.0f}"],
+        xlim=(-0.15, 2.05),
+        ylabel="Units per hour",
+        xlabel="Price",
     )
-    ax.plot(
-        t_fut,
-        da_lo_mean,
-        color="#ff9896",
-        linestyle="--",
-        marker="v",
-        markersize=5,
-        linewidth=1.8,
-        label=f"DeepAR (Price={price_low:.0f})",
+    heading(
+        effect,
+        "Which model gets the direction right?",
+        f"All stores   /   Sales at USD {price_high:.0f} minus sales at USD {price_low:.0f}",
     )
-
-    # CausalDAG (do-calculus): high price BELOW low price!
-    cd_hi_mean = causal_high[store_idx].mean[:, 2]
-    cd_lo_mean = causal_low[store_idx].mean[:, 2]
-    ax.plot(
-        t_fut,
-        cd_hi_mean,
-        color="#1f77b4",
-        marker="o",
-        markersize=5,
-        linewidth=2.1,
-        label=f"CausalDAG do(Price={price_high:.0f})",
+    effect.axhline(0, lw=1, color=GRAY)
+    for values, label, color, style in [
+        (deepar_ate, "DeepAR", ORANGE, "o--"),
+        (causal_ate, "Causal DAG", BLUE, "o-"),
+        (true_ate, "True effect", INK, "D-"),
+    ]:
+        effect.plot(
+            hours, values, style, label=label, lw=2.3, ms=5, color=color
+        )
+    effect.set(
+        xticks=hours, xlabel="Forecast hour", ylabel="Sales change (units)"
     )
-    ax.plot(
-        t_fut,
-        cd_lo_mean,
-        color="#2ca02c",
-        marker="s",
-        markersize=5,
-        linewidth=2.1,
-        label=f"CausalDAG do(Price={price_low:.0f})",
-    )
-
-    ax.set_title("2. What-If Forecasts (Store 0)", fontsize=11)
-    ax.set_xlabel("Relative Time Step")
-    ax.set_ylabel("Predicted Sales ($Y_t$)")
-    ax.legend(fontsize=7.8, loc="best", frameon=True)
-    ax.grid(alpha=0.25)
-
-    # ------------------------------------------------------------------
-    # Panel 3: Multi-Step Average Treatment Effect Across Horizon
-    # ------------------------------------------------------------------
-    ax = axes[2]
-    steps = np.arange(1, horizon + 1)
-    ax.axhline(0.0, color="#444444", linewidth=1.1, linestyle="-")
-
-    ax.plot(
-        steps,
-        true_ate,
-        color="#111111",
-        linewidth=2.5,
-        marker="D",
-        markersize=6,
-        label="True Causal ATE",
-    )
-    ax.plot(
-        steps,
-        causal_ate,
-        color="#1f77b4",
-        linewidth=2.2,
-        marker="o",
-        markersize=6,
-        label="CausalDAGEstimator (do)",
-    )
-    ax.plot(
-        steps,
-        deepar_ate,
-        color="#d62728",
-        linewidth=2.2,
-        linestyle="--",
-        marker="x",
-        markersize=7,
-        label="Conditional DeepAR (naive)",
-    )
-
-    ax.fill_between(
-        steps,
-        0.0,
-        deepar_ate,
-        color="#d62728",
-        alpha=0.10,
-    )
-    ax.fill_between(
-        steps,
-        0.0,
-        causal_ate,
-        color="#1f77b4",
-        alpha=0.10,
-    )
-
-    ax.set_title(
-        f"3. Multi-Step ATE: do(Price={price_high:.0f}) - do(Price={price_low:.0f})",
-        fontsize=11,
-    )
-    ax.set_xlabel("Forecast Horizon Step $k$")
-    ax.set_ylabel("Sales Change ($\\Delta Y_{T+k}$)")
-    ax.set_xticks(steps)
-    ax.legend(fontsize=8.5, loc="center right", frameon=True)
-    ax.grid(alpha=0.25)
-
-    fig.suptitle(
-        "Simpson's Paradox in Dynamic Pricing: Conditional DeepAR vs Temporal Causal DAG",
-        fontsize=13,
-        fontweight="bold",
-        y=1.01,
-    )
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, bbox_inches="tight")
-    plt.close(fig)
+    legend(effect, columns=3, loc="center")
+    save(fig, output_path)
 
 
 def plot_counterfactuals(pairs, forecasts, replay, price, output_path):
     """Compare forecasts with the same realized demand and sales shocks."""
-    import matplotlib.pyplot as plt
+    from plotting import BLUE, GRAY, INK, ORANGE, heading, legend, panels, save
 
     factual = np.stack([label["target"] for _, label in pairs])
     sales = factual[:, 2]
@@ -379,40 +276,82 @@ def plot_counterfactuals(pairs, forecasts, replay, price, output_path):
         truth[:, k] += delta
 
     steps = np.arange(1, sales.shape[1] + 1)
-    fig, (scatter, path, error) = plt.subplots(
-        1, 3, figsize=(15, 4.6), layout="constrained"
+    fig, (prior, posterior, store, error) = panels(
+        f"What would sales have been at a fixed price of ${price:.0f}?",
+        "Simulated retail   /   A forecast uses the past. A counterfactual also uses the outcomes observed during those hours.",
+        "Only the simulation reveals the true alternative. The replay uses extra information, so this comparison does not rank forecasting skill.",
     )
-    fig.suptitle(
-        f"Sales at a fixed price of ${price:.0f} across {len(pairs)} simulated stores",
-        fontsize=15,
+    store.plot(steps, sales[0], ":", color=GRAY, lw=2, label="Observed")
+    store.plot(
+        steps, truth[0], "D-", color=INK, lw=2, ms=4, label="True alternative"
     )
-    scatter.axline((0, 0), slope=1, color="0.5", linestyle="--")
-    path.plot(steps, sales[0], ":", color="0.4", label="Observed")
-    path.plot(steps, truth[0], "k.-", label="True counterfactual")
-    for predictions, label, color in [
-        (forecasts, "Intervention", "#d55e00"),
-        (replay, "Counterfactual", "#0072b2"),
+    estimates = [
+        np.stack([f.mean[:, 2] for f in results])
+        for results in (forecasts, replay)
+    ]
+    low = min(v.min() for v in [truth, *estimates]) - 3
+    high = max(v.max() for v in [truth, *estimates]) + 3
+    for ax, estimate, title, label, color in [
+        (
+            prior,
+            estimates[0],
+            "What can history alone predict?",
+            "Forecast",
+            ORANGE,
+        ),
+        (
+            posterior,
+            estimates[1],
+            "What does seeing the event add?",
+            "Replay",
+            BLUE,
+        ),
     ]:
-        estimate = np.stack([f.mean[:, 2] for f in predictions])
-        scatter.scatter(truth, estimate, s=16, alpha=0.6, color=color)
-        path.plot(steps, estimate[0], "o-", color=color, label=label)
         mae = np.abs(estimate - truth).mean(axis=0)
-        error.plot(steps, mae, "o-", color=color, label=label)
-    scatter.set(
-        title="All stores and hours",
-        xlabel="True counterfactual sales",
-        ylabel="Predicted sales",
+        heading(
+            ax,
+            title,
+            f"{label}   /   Mean absolute error   {mae.mean():.2f} units",
+        )
+        ax.plot(
+            [low, high],
+            [low, high],
+            "--",
+            lw=1.4,
+            color=GRAY,
+            label="Exact match",
+        )
+        ax.scatter(
+            truth, estimate, color=color, alpha=0.70, s=21, edgecolors="none"
+        )
+        ax.set(
+            xlim=(low, high),
+            ylim=(low, high),
+            xlabel="True alternative sales (units)",
+            ylabel="Estimated units",
+        )
+        legend(ax, loc="upper left")
+        store.plot(
+            steps, estimate[0], "o--", color=color, lw=2, label=label, ms=4
+        )
+        error.plot(steps, mae, "o-", color=color, lw=2.4, label=label, ms=5)
+
+    heading(
+        store,
+        "What happened at one store?",
+        "The dotted line shows sales at the original prices.",
     )
-    path.set(title="First store", xlabel="Hour", ylabel="Sales")
-    error.set(title="Error across stores", xlabel="Hour", ylabel="Mean absolute error")
-    error.set_ylim(bottom=0)
-    for ax in (path, error):
-        ax.legend(fontsize=8)
-    for ax in (scatter, path, error):
-        ax.grid(alpha=0.2)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=150)
-    plt.close(fig)
+    heading(
+        error,
+        "How does error change over time?",
+        f"Mean absolute error across {len(pairs)} stores",
+    )
+    store.set_ylabel("Units sold")
+    error.set(ylabel="Absolute error (units)", ylim=(0, None))
+    for ax in (store, error):
+        ax.set(xticks=steps, xlabel="Hour of the price change")
+        legend(ax)
+    save(fig, output_path)
 
 
 def main() -> None:
@@ -423,7 +362,7 @@ def main() -> None:
         "--output-plot",
         type=Path,
         default=None,
-        help="Optional path to save a 3-panel matplotlib comparison plot (PNG).",
+        help="Optional path to save a four-panel matplotlib comparison plot (PNG).",
     )
     parser.add_argument(
         "--counterfactual-plot",
@@ -449,11 +388,10 @@ def main() -> None:
 
     # Use GluonTS's split() API for train/test splits
     mv_train, mv_test_template = split(mv_data, offset=-prediction_length)
-    mv_test_pairs = list(
-        mv_test_template.generate_instances(
-            prediction_length=prediction_length
-        )
+    test_data = mv_test_template.generate_instances(
+        prediction_length=prediction_length
     )
+    mv_test_pairs = list(test_data)
     mv_test_inputs = [inp for inp, _ in mv_test_pairs]
 
     cond_train, cond_test_template = split(
@@ -564,38 +502,18 @@ def main() -> None:
         )
         causal_predictor = causal_estimator.train(mv_train)
 
-        # Standard observational evaluation via GluonTS MultivariateEvaluator
-        obs_fcsts, obs_tss = make_evaluation_predictions(
-            dataset=mv_data, predictor=causal_predictor, num_samples=100
-        )
-        agg_metrics, _ = MultivariateEvaluator()(
-            list(obs_tss), list(obs_fcsts)
-        )
+        evaluate_observations(causal_predictor, test_data, dag)
 
         # Interventional what-if queries using Pearl's do()
         # Share exogenous quantiles across the two price scenarios.
-        torch.manual_seed(77)
-        causal_high = list(
-            causal_predictor.predict(
-                do(
-                    mv_test_inputs,
-                    {"price": price_high},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
+        causal_high, causal_low = paired_forecasts(
+            causal_predictor,
+            dag,
+            mv_test_inputs,
+            {"price": price_high},
+            {"price": price_low},
         )
-        torch.manual_seed(77)
-        causal_low = list(
-            causal_predictor.predict(
-                do(
-                    mv_test_inputs,
-                    {"price": price_low},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
-        )
+        report_effect("Price on sales", causal_high, causal_low, 2)
         causal_ate = np.mean(
             [
                 fh.mean[:, 2] - fl.mean[:, 2]
@@ -616,7 +534,11 @@ def main() -> None:
                 )
             )
             plot_counterfactuals(
-                mv_test_pairs, causal_high, replay, price_high, args.counterfactual_plot
+                mv_test_pairs,
+                causal_high,
+                replay,
+                price_high,
+                args.counterfactual_plot,
             )
 
     print(
@@ -641,14 +563,10 @@ def main() -> None:
             f"{name} matches the causal sign at {matches}/{len(true_ate)} "
             f"steps, mean absolute error = {mae:.2f} sales units"
         )
-    print(
-        f"Observational mean weighted quantile loss:  {agg_metrics['mean_wQuantileLoss']:.4f}"
-    )
 
     if args.output_plot is not None:
         plot_simpsons_paradox(
             mv_data=mv_data,
-            mv_test_inputs=mv_test_inputs,
             deepar_high=deepar_high,
             deepar_low=deepar_low,
             causal_high=causal_high,

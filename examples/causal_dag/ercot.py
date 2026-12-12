@@ -34,7 +34,7 @@ Physical Temporal Causal DAG (pure mediation with strict lagged exclusions):
 
 Demonstrates all three levels of Pearl's Causal Hierarchy using GluonTS's
 ``PandasDataset``, ``split``, ``TestData``, ``evaluate_forecasts``,
-``SampleForecast.copy_dim().plot()``, ``do()``, and ``counterfactual()``.
+``SampleForecast.copy_dim()``, ``do()``, and ``counterfactual()``.
 """
 
 import argparse
@@ -45,13 +45,15 @@ import urllib.request
 import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
-import torch
 
+from evaluation import (
+    evaluate_observations,
+    paired_forecasts,
+    report_effect,
+)
 from gluonts.dataset.pandas import PandasDataset
 from gluonts.dataset.repository import get_download_path
 from gluonts.dataset.split import split
-from gluonts.ev.metrics import MAE, MeanWeightedSumQuantileLoss
-from gluonts.model.evaluation import evaluate_forecasts
 from gluonts.model.forecast import SampleForecast
 from gluonts.torch import CausalDAGEstimator
 from gluonts.torch.distributions import (
@@ -69,12 +71,6 @@ ERCOT_DATA_URL = (
     "https://raw.githubusercontent.com/rpglab/WholesaleElectrPricePredict/"
     "master/dataset_train_4_0to200.csv"
 )
-
-
-def _seed_all(seed: int) -> None:
-    pl.seed_everything(seed, workers=False)
-    if torch.backends.mps.is_available():
-        torch.mps.manual_seed(seed)
 
 
 def load_ercot_houston_daily(csv_path: Path | None = None) -> pd.DataFrame:
@@ -130,7 +126,6 @@ def load_ercot_houston_daily(csv_path: Path | None = None) -> pd.DataFrame:
 
 
 def plot_ercot_results(
-    daily: pd.DataFrame,
     heatwave_load_samples: np.ndarray,
     obs_load_median: np.ndarray,
     mild_load_samples: np.ndarray,
@@ -142,147 +137,88 @@ def plot_ercot_results(
     spike_l3_fcst: SampleForecast,
     output_path: Path,
 ) -> None:
-    import matplotlib.dates as mdates
-    import matplotlib.pyplot as plt
-
-    fig, axes = plt.subplots(1, 3, figsize=(18.0, 5.0), dpi=150)
-
-    # Panel 1: Real-World Daily ERCOT Curve (Temp -> Peak Load -> Price)
-    ax = axes[0]
-    clean = daily.dropna(subset=["temp_max", "load_peak_gw", "price_mean"])
-    y_cap = float(clean["price_mean"].quantile(0.99))
-    sub = clean[clean["price_mean"] <= y_cap]
-    sc = ax.scatter(
-        sub["temp_max"],
-        sub["load_peak_gw"],
-        c=sub["price_mean"],
-        cmap="inferno",
-        alpha=0.65,
-        s=16,
-        edgecolors="none",
+    from plotting import (
+        BLUE,
+        GRAY,
+        ORANGE,
+        TEAL,
+        band,
+        event_paths,
+        heading,
+        legend,
+        panels,
+        save,
     )
-    cbar = fig.colorbar(sc, ax=ax, pad=0.02)
-    cbar.set_label("Daily Mean Price ($/MWh)", fontsize=9)
-    ax.set_title(
-        "1. ERCOT Houston (2015-2018): Temp → Load → Price", fontsize=11
-    )
-    ax.set_xlabel("Daily Max Temperature (°F)")
-    ax.set_ylabel("Daily Peak Load (GW)")
-    ax.grid(alpha=0.25)
 
-    # Panel 2: Level-2 14-Day Heatwave Mediation with 50% & 90% Quantile Bands
-    ax = axes[1]
+    fig, (load, spike, price, avoided) = panels(
+        "How does heat affect Houston electricity prices?",
+        f"ERCOT   /   Eight summer windows on the left. A 20% load reduction starting {spike_start_str} on the right.",
+        "Shading shows the middle 90% of simulated window averages for load and the middle 90% of daily price forecasts for the event.",
+    )
     days = np.arange(1, len(obs_load_median) + 1)
-
-    for samples, color, marker, label in [
-        (heatwave_load_samples, "#d62728", "^", "do(Temp = 100°F) Load"),
-        (mild_load_samples, "#1f77b4", "v", "do(Temp = 70°F) Load"),
-    ]:
-        med = np.median(samples, axis=0)
-        q25, q75 = np.quantile(samples, [0.25, 0.75], axis=0)
-        q05, q95 = np.quantile(samples, [0.05, 0.95], axis=0)
-        ax.plot(
-            days,
-            med,
-            color=color,
-            linewidth=2.1,
-            marker=marker,
-            markersize=4,
-            label=label,
-        )
-        ax.fill_between(days, q25, q75, color=color, alpha=0.22)
-        ax.fill_between(days, q05, q95, color=color, alpha=0.10)
-
-    ax.plot(
+    load_gap = (
+        np.median(heatwave_load_samples, axis=0)
+        - np.median(mild_load_samples, axis=0)
+    ).mean()
+    heading(
+        load,
+        "How much more power is needed?",
+        f"Average gap between median peak loads   {load_gap:+.2f} GW",
+    )
+    band(load, days, heatwave_load_samples, ORANGE, "100°F")
+    band(load, days, mild_load_samples, BLUE, "70°F")
+    load.plot(
         days,
         obs_load_median,
-        color="#333333",
-        linewidth=1.7,
-        linestyle=":",
-        label="Observational Load (median)",
+        color=GRAY,
+        ls=":",
+        lw=2,
+        label="No intervention",
     )
-    ax.set_title(
-        "2. Level-2 Heatwave Mediation (Median + 50%/90% PI)", fontsize=11
-    )
-    ax.set_xlabel("Forecast Horizon Day (Summer 2018 Avg)")
-    ax.set_ylabel("Predicted Peak Load (GW)", color="#222222")
-    ax.grid(alpha=0.25)
+    load.set_ylabel("Peak load (GW)")
+    legend(load, columns=3, loc="lower left")
 
-    ax2 = ax.twinx()
-    ax2.plot(
-        days,
-        heatwave_price_median,
-        color="#b2182b",
-        linestyle="--",
-        linewidth=1.6,
-        alpha=0.85,
-        label="do(Temp = 100°F) Price",
+    price_gap = (heatwave_price_median - mild_price_median).mean()
+    heading(
+        price,
+        "How much does the price change?",
+        f"Average difference in median prices   {price_gap:+.2f} USD/MWh",
     )
-    ax2.plot(
-        days,
-        mild_price_median,
-        color="#2166ac",
-        linestyle="--",
-        linewidth=1.6,
-        alpha=0.85,
-        label="do(Temp = 70°F) Price",
-    )
-    ax2.set_ylabel("Predicted Median Price ($/MWh)", color="#555555")
+    for values, color, label in [
+        (heatwave_price_median, ORANGE, "100°F"),
+        (mild_price_median, BLUE, "70°F"),
+    ]:
+        price.plot(days, values, color=color, label=label, marker=".", lw=2.4)
+    price.set_ylabel("Daily price (USD/MWh)")
+    legend(price)
 
-    lines1, labels1 = ax.get_legend_handles_labels()
-    lines2, labels2 = ax2.get_legend_handles_labels()
-    ax.legend(
-        lines1 + lines2,
-        labels1 + labels2,
-        fontsize=7.2,
-        loc="upper left",
-        frameon=True,
+    heading(
+        spike,
+        "Would the price spike have been smaller?",
+        "Orange uses history only. Teal also uses observed prices.",
     )
+    observed = spike_obs_price.to_numpy()
+    alternative = spike_l3_fcst.copy_dim(2)
+    event_paths(spike, observed, spike_l2_fcst.copy_dim(2), alternative)
+    spike.set_ylabel("Daily price (USD/MWh)")
 
-    # Panel 3: GluonTS SampleForecast.copy_dim().plot() with 50%/90% Intervals
-    ax = axes[2]
-    spike_l2_fcst.copy_dim(2).plot(
-        intervals=(0.5, 0.9),
-        ax=ax,
-        color="#ff7f0e",
-        name="Level-2 do(-20% Load) [50%/90% PI]",
+    reduction = observed - alternative.median
+    heading(
+        avoided,
+        "How much lower was the modeled price?",
+        f"Observed minus replay   {reduction.mean():+.2f} USD/MWh on average",
     )
-    spike_l3_fcst.copy_dim(2).plot(
-        intervals=(0.5, 0.9),
-        ax=ax,
-        color="#2ca02c",
-        name="Level-3 Counterfactual (-20% Load)",
-    )
-    ax.plot(
-        spike_obs_price.index,
-        spike_obs_price.values,
-        color="#111111",
-        linewidth=2.2,
-        marker="o",
-        markersize=4,
-        label="Observed Factual Price",
-        zorder=5,
-    )
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
-    ax.xaxis.set_major_locator(mdates.DayLocator(interval=3))
-    ax.set_title(
-        f"3. Level-3 Counterfactual ({spike_start_str}, 14d)", fontsize=11
-    )
-    ax.set_xlabel("Date")
-    ax.set_ylabel("Daily Mean Price ($/MWh)")
-    ax.legend(fontsize=7.6, loc="upper left", frameon=True)
-    ax.grid(alpha=0.25)
-
-    fig.suptitle(
-        "ERCOT Houston Electricity Market: Causal Mediation & Demand-Response Counterfactuals",
-        fontsize=13,
-        fontweight="bold",
-        y=1.01,
-    )
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, bbox_inches="tight")
-    plt.close(fig)
+    avoided.bar(days, reduction, color=TEAL)
+    avoided.axhline(0, color=GRAY, lw=1)
+    avoided.set_ylabel("Price reduction (USD/MWh)")
+    for ax in (load, price, spike, avoided):
+        ax.set_xticks([1, 3, 5, 7, 9, 11, 14])
+        ax.set_xlabel(
+            "Day of summer window"
+            if ax in (load, price)
+            else "Day of price spike window"
+        )
+    save(fig, output_path)
 
 
 def main() -> None:
@@ -299,11 +235,11 @@ def main() -> None:
         "--output-plot",
         type=Path,
         default=None,
-        help="Optional path to save a 3-panel matplotlib comparison plot (PNG).",
+        help="Optional path to save a four-panel matplotlib comparison plot (PNG).",
     )
     args = parser.parse_args()
 
-    _seed_all(42)
+    pl.seed_everything(42, workers=False)
 
     freq = "1D"
     prediction_length = 14
@@ -357,6 +293,7 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         estimator = CausalDAGEstimator(
+            use_inverse_cdf=True,
             freq=freq,
             prediction_length=prediction_length,
             context_length=context_length,
@@ -392,64 +329,27 @@ def main() -> None:
         )
         predictor = estimator.train(train_ds, validation_data=val_ds)
 
-        # 1. Level-1 Observational Evaluation via GluonTS evaluate_forecasts
-        obs_fcsts = list(predictor.predict(test_data.input))
-        metrics = [
-            MAE(),
-            MeanWeightedSumQuantileLoss(quantile_levels=[0.1, 0.5, 0.9]),
-        ]
-        overall_df = evaluate_forecasts(
-            obs_fcsts, test_data=test_data, metrics=metrics, axis=None
-        )
-        per_node_df = evaluate_forecasts(
-            obs_fcsts, test_data=test_data, metrics=metrics, axis=(0, 2)
-        )
+        obs_fcsts = evaluate_observations(predictor, test_data, dag)
 
         # 2. Level-2 Interventional Heatwave Mediation: do(temp_max=100F) vs do(temp_max=70F)
-        fcst_heatwave = list(
-            predictor.predict(
-                do(
-                    test_data.input,
-                    {"temp_max": 100.0},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
+        fcst_heatwave, fcst_mild = paired_forecasts(
+            predictor,
+            dag,
+            test_data.input,
+            {"temp_max": 100.0},
+            {"temp_max": 70.0},
         )
-        fcst_mild = list(
-            predictor.predict(
-                do(
-                    test_data.input,
-                    {"temp_max": 70.0},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
-        )
+        report_effect("Heatwave on peak load", fcst_heatwave, fcst_mild, 1)
 
         # Direct Load intervention + reverse invariance check (matched seed)
-        _seed_all(77)
-        fcst_hi_load = list(
-            predictor.predict(
-                do(
-                    test_data.input,
-                    {"load_peak_gw": 18.5},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
+        fcst_hi_load, fcst_lo_load = paired_forecasts(
+            predictor,
+            dag,
+            test_data.input,
+            {"load_peak_gw": 18.5},
+            {"load_peak_gw": 11.5},
         )
-        _seed_all(77)
-        fcst_lo_load = list(
-            predictor.predict(
-                do(
-                    test_data.input,
-                    {"load_peak_gw": 11.5},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
-        )
+        report_effect("Peak load on price", fcst_hi_load, fcst_lo_load, 2)
 
         # Window-averaged sample trajectories for quantile fans across Summer 2018
         heatwave_load_samples = np.mean(
@@ -555,24 +455,11 @@ def main() -> None:
         spike_l2_price = spike_l2.copy_dim(2).median
         spike_l3_price = spike_l3.copy_dim(2).median
 
-    wql_col = "mean_weighted_sum_quantile_loss"
-    print(
-        "\n=== ERCOT Houston Daily Market (2015-2018, 1,461 days, 8 Summer 2018 windows) ==="
-    )
-    print(
-        f"Level-1 Observational Overall wQL: {overall_df[wql_col].iloc[0]:.4f}, "
-        f"MAE: {overall_df['MAE[0.5]'].iloc[0]:.4f}"
-    )
-    for idx, name in enumerate(["temp_max", "load_peak_gw", "price_mean"]):
-        print(
-            f"  Node {name:14s} -> wQL: {per_node_df[wql_col].iloc[idx]:.4f}, "
-            f"MAE: {per_node_df['MAE[0.5]'].iloc[idx]:.4f}"
-        )
     print(
         "\n--- Level-2 Heatwave Mediation: do(Temp=100F) vs do(Temp=70F) ---"
     )
     print(
-        f"  Mean Peak Load: {heatwave_load.mean():.2f} GW vs {mild_load.mean():.2f} GW "
+        f"  Average of median peak loads: {heatwave_load.mean():.2f} GW vs {mild_load.mean():.2f} GW "
         f"(difference = {heatwave_load.mean() - mild_load.mean():+.2f} GW)"
     )
     print(
@@ -612,7 +499,6 @@ def main() -> None:
 
     if args.output_plot is not None:
         plot_ercot_results(
-            daily=daily,
             heatwave_load_samples=heatwave_load_samples,
             obs_load_median=obs_load_median,
             mild_load_samples=mild_load_samples,

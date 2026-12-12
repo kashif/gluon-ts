@@ -38,7 +38,7 @@ Confounding Mechanism:
     * `CausalDAGEstimator` models all three nodes jointly with matched
       per-node distribution heads (`BernoulliOutput`, `GammaOutput`,
       `StudentTOutput`) and uses Pearl's `do()` operator to isolate:
-        1. Unconfounded price elasticity `do(price = p)`
+        1. Modeled price response `do(price = p)`
         2. Interventional policy comparison (`do(feat, price)`).
 """
 
@@ -50,14 +50,16 @@ import urllib.request
 import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
+import torch
 
+from evaluation import (
+    evaluate_observations,
+    paired_forecasts,
+    report_effect,
+)
 from gluonts.dataset.pandas import PandasDataset
 from gluonts.dataset.repository import get_download_path
 from gluonts.dataset.split import split
-from gluonts.evaluation import (
-    MultivariateEvaluator,
-    make_evaluation_predictions,
-)
 from gluonts.torch import CausalDAGEstimator, DeepAREstimator
 from gluonts.torch.distributions import (
     BernoulliOutput,
@@ -154,14 +156,13 @@ def compute_econometric_benchmarks(df: pd.DataFrame):
         p = grp["price"].to_numpy()
         f = grp["feat"].to_numpy()
         y = grp["logmove"].to_numpy()
-        unadj_slope = float(np.cov(p, y)[0, 1] / np.var(p))
+        unadj_slope = float(np.polyfit(p, y, 1)[0])
         X = np.column_stack([np.ones_like(p), p, f])
         beta = np.linalg.lstsq(X, y, rcond=None)[0]
         benchmarks[str(brand)] = {
             "mean_price": float(p.mean()),
             "unadj_slope": unadj_slope,
             "adj_slope": float(beta[1]),
-            "feat_effect": float(beta[2]),
             "corr_price_feat": float(np.corrcoef(p, f)[0, 1]),
         }
     return benchmarks
@@ -175,163 +176,121 @@ def plot_dominicks_oj_results(
     policy_sales: dict,
     output_path: Path,
 ) -> None:
-    import matplotlib.pyplot as plt
+    from plotting import (
+        BLUE,
+        GRAY,
+        INK,
+        ORANGE,
+        TEAL,
+        heading,
+        legend,
+        panels,
+        save,
+    )
 
-    fig, axes = plt.subplots(1, 3, figsize=(17.0, 4.9), dpi=150)
-
-    # ------------------------------------------------------------------
-    # Panel 1: Real Confounding in Minute Maid (Dominick's OJ)
-    # ------------------------------------------------------------------
-    ax = axes[0]
-    mm = panel[panel["brand"] == "minute.maid"].dropna(
+    fig, (sales, adjusted, models, policies) = panels(
+        "How much of a promotion comes from the price cut?",
+        "Dominick’s orange juice   /   Chicago stores often advertise and discount the same product in the same week.",
+        "The policy panel compares geometric mean unit sales with a regular price of USD 2.50 and no ad. The discount price is USD 1.70.",
+    )
+    mm = panel.loc[panel["brand"] == "minute.maid"].dropna(
         subset=["feat", "price", "logmove"]
     )
-    no_ad = mm[mm["feat"] == 0]
-    with_ad = mm[mm["feat"] == 1]
-
-    ax.scatter(
-        no_ad["price"][::4],
-        no_ad["logmove"][::4],
-        color="#1f77b4",
-        alpha=0.25,
-        s=12,
-        label="No Ad (feat = 0)",
+    heading(
+        sales,
+        "How do advertised weeks differ?",
+        "Minute Maid   /   Observed price and weekly log sales",
     )
-    ax.scatter(
-        with_ad["price"][::2],
-        with_ad["logmove"][::2],
-        color="#ff7f0e",
-        alpha=0.35,
-        s=14,
-        label="In-Store Ad (feat = 1)",
-    )
-
-    xg = np.linspace(
-        mm["price"].quantile(0.02), mm["price"].quantile(0.98), 60
-    )
-    s_pool, b_pool = np.polyfit(mm["price"], mm["logmove"], 1)
-    ax.plot(
-        xg,
-        s_pool * xg + b_pool,
-        color="#d62728",
-        linestyle="--",
-        linewidth=2.3,
-        label=f"Pooled OLS: {s_pool:+.2f} (confounded)",
-    )
-
-    for sub, color, tag in [
-        (no_ad, "#1f77b4", "feat=0"),
-        (with_ad, "#d95f02", "feat=1"),
-    ]:
-        s_i, b_i = np.polyfit(sub["price"], sub["logmove"], 1)
-        x_i = np.linspace(
-            sub["price"].quantile(0.05), sub["price"].quantile(0.95), 40
+    for flag, color, label in [(0, BLUE, "No ad"), (1, ORANGE, "In flyer")]:
+        group = mm[mm["feat"] == flag]
+        x, y = group["price"], group["logmove"]
+        sales.scatter(x, y, color=color, s=6, edgecolors="none", alpha=0.08)
+        slope, intercept = np.polyfit(x, y, 1)
+        span = np.percentile(x, [3, 97])
+        sales.plot(
+            span, slope * span + intercept, color=color, lw=2.7, label=label
         )
-        ax.plot(
-            x_i,
-            s_i * x_i + b_i,
-            color=color,
-            linewidth=2.1,
-            label=f"{tag} OLS: {s_i:+.2f}",
-        )
+    sales.set(xlabel="Price (USD)", ylabel="Log of weekly sales")
+    legend(sales, loc="upper right")
 
-    ax.set_title("1. Dominick's OJ (Minute Maid): Ad Confounding", fontsize=11)
-    ax.set_xlabel("Weekly Retail Price")
-    ax.set_ylabel("Weekly Log Unit Sales (logmove)")
-    ax.legend(fontsize=7.8, loc="upper right", frameon=True)
-    ax.grid(alpha=0.25)
-
-    # ------------------------------------------------------------------
-    # Panel 2: Per-Brand Price Slope (Confounded vs Unconfounded)
-    # ------------------------------------------------------------------
-    ax = axes[1]
     brands = ["dominicks", "minute.maid", "tropicana"]
-    labels = ["Dominick's", "Minute Maid", "Tropicana"]
-    x = np.arange(len(brands))
-    w = 0.20
-
-    unadj_vals = [benchmarks[b]["unadj_slope"] for b in brands]
-    adj_vals = [benchmarks[b]["adj_slope"] for b in brands]
-    da_vals = [deepar_slopes[b] for b in brands]
-    cd_vals = [causal_slopes[b] for b in brands]
-
-    ax.bar(
-        x - 1.5 * w,
-        unadj_vals,
-        w,
-        color="#f4a582",
-        edgecolor="#b2182b",
-        label="Unadjusted OLS (ignores feat)",
+    labels = ["Dominick’s", "Minute Maid", "Tropicana"]
+    heading(
+        adjusted,
+        "Does adjusting for ads change the slope?",
+        "Linear fits to the same observed sales",
     )
-    ax.bar(
-        x - 0.5 * w,
-        da_vals,
-        w,
-        color="#d62728",
-        label="Conditional DeepAR (price only)",
+    heading(
+        models,
+        "How sensitive are predicted sales?",
+        "Model slopes from two prices USD 0.80 apart",
     )
-    ax.bar(
-        x + 0.5 * w,
-        adj_vals,
-        w,
-        color="#92c5de",
-        edgecolor="#2166ac",
-        label="Adjusted OLS (controls feat)",
-    )
-    ax.bar(
-        x + 1.5 * w,
-        cd_vals,
-        w,
-        color="#1f77b4",
-        label="CausalDAGEstimator do(price)",
-    )
-    ax.axhline(0.0, color="#333333", linewidth=0.9)
-    ax.set_xticks(x)
-    ax.set_xticklabels(labels)
-    ax.set_ylabel("d(logmove) / d(price)")
-    ax.set_title("2. Price Sensitivity Across Brands", fontsize=11)
-    ax.legend(fontsize=7.5, loc="lower right", frameon=True)
-    ax.grid(axis="y", alpha=0.25)
-
-    # ------------------------------------------------------------------
-    # Panel 3: Interventional Policy Comparison via Joint do()
-    # ------------------------------------------------------------------
-    ax = axes[2]
-    policy_names = list(policy_sales.keys())
-    policy_vals = [policy_sales[k] for k in policy_names]
-    colors = ["#7f7f7f", "#1f77b4", "#ff7f0e", "#2ca02c", "#9467bd"]
-    bars = ax.barh(
-        range(len(policy_names)),
-        policy_vals,
-        color=colors[: len(policy_names)],
-        alpha=0.88,
-    )
-    ax.set_yticks(range(len(policy_names)))
-    ax.set_yticklabels(policy_names, fontsize=8.5)
-    ax.invert_yaxis()
-    ax.set_xlabel("Mean Predicted Weekly Log Sales (logmove)")
-    ax.set_title("3. CausalDAG What-If Policy Decomposition", fontsize=11)
-    ax.set_xlim(min(policy_vals) - 0.4, max(policy_vals) + 0.5)
-    for bar, val in zip(bars, policy_vals):
-        ax.text(
-            val + 0.04,
-            bar.get_y() + bar.get_height() / 2,
-            f"{val:.2f}",
-            va="center",
-            fontsize=8.5,
+    for ax, first, second, names in [
+        (
+            adjusted,
+            [benchmarks[b]["unadj_slope"] for b in brands],
+            [benchmarks[b]["adj_slope"] for b in brands],
+            ("Price only", "With ad control"),
+        ),
+        (
+            models,
+            [deepar_slopes[b] for b in brands],
+            [causal_slopes[b] for b in brands],
+            ("Conditional DeepAR", "Causal DAG"),
+        ),
+    ]:
+        y = np.arange(len(brands))
+        ax.grid(False, axis="y")
+        ax.grid(axis="x", color="#DFE7EC")
+        ax.hlines(y, first, second, color="#A5B5C5", lw=3)
+        for data, label, color, marker in [
+            (first, names[0], ORANGE, "o"),
+            (second, names[1], BLUE, "D"),
+        ]:
+            ax.scatter(
+                data,
+                y,
+                s=70,
+                marker=marker,
+                label=label,
+                color=color,
+                zorder=3,
+            )
+        ax.set(
+            yticks=y,
+            yticklabels=labels,
+            ylim=(2.5, -1),
+            xlabel="Change in log sales per dollar",
         )
-    ax.grid(axis="x", alpha=0.25)
+        legend(ax, loc="upper center")
+    left = min(adjusted.get_xlim()[0], models.get_xlim()[0])
+    for ax in (adjusted, models):
+        ax.set_xlim(left, 0)
 
-    fig.suptitle(
-        "Real-World Retail Causal Forecasting on Dominick's Orange Juice (83 Stores, 3 Brands)",
-        fontsize=13,
-        fontweight="bold",
-        y=1.01,
+    heading(
+        policies,
+        "Which policy lifts Minute Maid sales?",
+        "Simulated change from regular price and no ad",
     )
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, bbox_inches="tight")
-    plt.close(fig)
+    log_sales = np.array(list(policy_sales.values()))
+    lifts = 100 * np.expm1(log_sales[1:] - log_sales[0])
+    labels = ["Discount only", "Ad only", "Ad, price varies", "Ad + discount"]
+    bars = policies.barh(
+        labels, lifts, color=[BLUE, ORANGE, GRAY, TEAL], height=0.6
+    )
+    policies.bar_label(
+        bars,
+        labels=[f"{v:+.0f}%" for v in lifts],
+        padding=5,
+        weight="bold",
+        color=INK,
+        fontsize=10.5,
+    )
+    policies.grid(False, axis="y")
+    policies.invert_yaxis()
+    policies.margins(x=0.23)
+    policies.set_xlabel("Change in geometric mean sales (%)")
+    save(fig, output_path)
 
 
 def main() -> None:
@@ -348,7 +307,7 @@ def main() -> None:
         "--output-plot",
         type=Path,
         default=None,
-        help="Optional path to save a 3-panel matplotlib comparison plot (PNG).",
+        help="Optional path to save a four-panel matplotlib comparison plot (PNG).",
     )
     args = parser.parse_args()
 
@@ -388,12 +347,10 @@ def main() -> None:
     causal_train, causal_test_tmpl = split(
         causal_ds, offset=-prediction_length
     )
-    causal_test_inputs = [
-        inp
-        for inp, _ in causal_test_tmpl.generate_instances(
-            prediction_length=prediction_length
-        )
-    ]
+    test_data = causal_test_tmpl.generate_instances(
+        prediction_length=prediction_length
+    )
+    causal_test_inputs = list(test_data.input)
 
     cond_train, cond_test_tmpl = split(cond_ds, offset=-prediction_length)
     cond_test_inputs = [
@@ -455,6 +412,7 @@ def main() -> None:
             node_names=["feat", "price", "logmove"],
         )
         causal_estimator = CausalDAGEstimator(
+            use_inverse_cdf=True,
             freq=freq,
             prediction_length=prediction_length,
             context_length=context_length,
@@ -487,13 +445,7 @@ def main() -> None:
         )
         causal_predictor = causal_estimator.train(causal_train)
 
-        # Standard observational evaluation via GluonTS MultivariateEvaluator
-        obs_fcsts, obs_tss = make_evaluation_predictions(
-            dataset=causal_ds, predictor=causal_predictor, num_samples=100
-        )
-        agg_metrics, _ = MultivariateEvaluator()(
-            list(obs_tss), list(obs_fcsts)
-        )
+        evaluate_observations(causal_predictor, test_data, dag)
 
         # ------------------------------------------------------------------
         # Evaluate per-brand price elasticity: delta_p = +/- 0.40 around mean
@@ -546,26 +498,14 @@ def main() -> None:
                 for e in causal_test_inputs
                 if brand_of_item[e["item_id"]] == brand
             ]
-            cd_hi = list(
-                causal_predictor.predict(
-                    do(
-                        brand_mv,
-                        {"price": p_high},
-                        prediction_length=prediction_length,
-                        dag=dag,
-                    )
-                )
+            cd_hi, cd_lo = paired_forecasts(
+                causal_predictor,
+                dag,
+                brand_mv,
+                {"price": p_high},
+                {"price": p_low},
             )
-            cd_lo = list(
-                causal_predictor.predict(
-                    do(
-                        brand_mv,
-                        {"price": p_low},
-                        prediction_length=prediction_length,
-                        dag=dag,
-                    )
-                )
-            )
+            report_effect(f"{brand} price on log sales", cd_hi, cd_lo, 2)
             causal_slopes[brand] = float(
                 np.mean(
                     [
@@ -588,6 +528,7 @@ def main() -> None:
         p_disc = 1.70
 
         def mean_logsales(interventions):
+            torch.manual_seed(77)
             fcsts = list(
                 causal_predictor.predict(
                     do(
@@ -620,9 +561,6 @@ def main() -> None:
         "\n=== Dominick's Orange Juice (249 store-brand series, 121 weeks) ==="
     )
     print(
-        f"Observational mean weighted quantile loss: {agg_metrics['mean_wQuantileLoss']:.4f}\n"
-    )
-    print(
         f"{'Brand':12s} | {'Unadj OLS':>10s} | {'DeepAR':>10s} | "
         f"{'Adj OLS':>10s} | {'CausalDAG':>10s} | {'corr(p,feat)':>12s}"
     )
@@ -635,11 +573,11 @@ def main() -> None:
             f"{bm['corr_price_feat']:+12.3f}"
         )
 
-    print(
-        "\n=== Minute Maid Interventional Policy Comparison (logmove) ==="
-    )
+    print("\n=== Minute Maid Interventional Policy Comparison (logmove) ===")
     for name, val in policy_sales.items():
-        print(f"  {name:42s}: {val:.3f}  (geometric mean {np.exp(val):,.0f} units/wk)")
+        print(
+            f"  {name:42s}: {val:.3f}  (geometric mean {np.exp(val):,.0f} units/wk)"
+        )
 
     if args.output_plot is not None:
         plot_dominicks_oj_results(

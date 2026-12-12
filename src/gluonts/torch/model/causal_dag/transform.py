@@ -233,13 +233,13 @@ def do(
 
     Examples
     --------
-    >>> cf_dataset = do(
-    ...     test_dataset,
-    ...     {"control": 2.0},
-    ...     prediction_length=12,
+    >>> data = [{"target": np.zeros((2, 10))}]
+    >>> scenario = do(
+    ...     data, {"control": [2.0, 3.0]}, prediction_length=2,
     ...     dag=CausalDAG.control_target(),
     ... )
-    >>> cf_forecasts = list(predictor.predict(cf_dataset))
+    >>> next(iter(scenario))["interventions"].tolist()
+    [[2.0, 3.0], [nan, nan]]
 
     Parameters
     ----------
@@ -389,13 +389,16 @@ def counterfactual(
 
     Examples
     --------
-    >>> cf_ds = counterfactual(
-    ...     test_pairs,
-    ...     {"price": 1.70},
-    ...     prediction_length=4,
-    ...     dag=dag,
+    >>> data = [{"target": np.array([[2, 3, 4], [8, 9, 10]])}]
+    >>> scenario = counterfactual(
+    ...     data, {"control": 1.0}, prediction_length=2,
+    ...     dag=CausalDAG.control_target(),
     ... )
-    >>> cf_forecasts = list(predictor.predict(cf_ds))
+    >>> entry = next(iter(scenario))
+    >>> entry["target"].tolist()
+    [[2.0], [8.0]]
+    >>> entry["factual_target"].tolist()
+    [[3.0, 4.0], [9.0, 10.0]]
     """
     unpacked: Dataset = _UnpackSplitPairs(dataset, factual_field=factual_field)  # type: ignore[assignment]
     tx: SimpleTransformation = ExtractFactualTarget(

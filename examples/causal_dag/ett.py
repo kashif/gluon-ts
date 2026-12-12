@@ -38,7 +38,7 @@ Demonstrates:
        invariance check (intervening on ``OT`` has zero causal effect on loads).
     3. Level-3 Pearl Counterfactual (Abduction -> Action -> Prediction) on a
        peak-temperature day in ETTh2 under 50% load shedding, plotted with
-       GluonTS's ``SampleForecast.copy_dim().plot()``.
+       GluonTS's ``SampleForecast.copy_dim()``.
 """
 
 import argparse
@@ -48,12 +48,14 @@ import tempfile
 import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
-import torch
 
+from evaluation import (
+    evaluate_observations,
+    paired_forecasts,
+    report_effect,
+)
 from gluonts.dataset.repository import get_dataset
 from gluonts.dataset.split import split
-from gluonts.ev.metrics import MAE, MeanWeightedSumQuantileLoss
-from gluonts.model.evaluation import evaluate_forecasts
 from gluonts.model.forecast import SampleForecast
 from gluonts.torch import CausalDAGEstimator
 from gluonts.torch.distributions import StudentTOutput
@@ -65,12 +67,6 @@ from gluonts.torch.model.causal_dag import (
 
 LOAD_CHANNELS = ["HUFL", "HULL", "MUFL", "MULL", "LUFL", "LULL"]
 ALL_CHANNELS = LOAD_CHANNELS + ["OT"]
-
-
-def _seed_all(seed: int) -> None:
-    pl.seed_everything(seed, workers=False)
-    if torch.backends.mps.is_available():
-        torch.mps.manual_seed(seed)
 
 
 def load_ett_multivariate_dataset():
@@ -119,127 +115,74 @@ def plot_ett_results(
     peak_l3_fcst: SampleForecast,
     output_path: Path,
 ) -> None:
-    import matplotlib.dates as mdates
-    import matplotlib.pyplot as plt
+    from plotting import (
+        BLUE,
+        GRAY,
+        ORANGE,
+        TEAL,
+        band,
+        event_paths,
+        heading,
+        legend,
+        panels,
+        save,
+    )
 
-    fig, axes = plt.subplots(1, 3, figsize=(18.0, 5.0), dpi=150)
-    hours = np.arange(len(obs_ot_median))
+    max_shift = max(forecast_differences[ch] for ch in LOAD_CHANNELS)
+    fig, (stress, gap, event, cooling) = panels(
+        "How does electrical load affect oil temperature?",
+        f"ETTh2   /   Average response across 20 windows and a closer look at the window starting {peak_date}.",
+        f"Reverse check   /   Setting oil temperature to 45°C versus 5°C changed mean load forecasts by at most {max_shift:.3g} load units.",
+    )
+    hours = np.arange(1, len(obs_ot_median) + 1)
+    heading(
+        stress,
+        "What if the load changes?",
+        "Median and 90% band for the average across windows",
+    )
+    band(stress, hours, high_load_ot_samples, ORANGE, "1.5× load")
+    band(stress, hours, low_load_ot_samples, BLUE, "0.5× load")
+    stress.plot(
+        hours, obs_ot_median, color=GRAY, ls=":", lw=2, label="No intervention"
+    )
+    legend(stress, columns=1, loc="upper left")
+    stress.set_ylabel("Oil temperature (°C)")
 
-    # Panel 1: Level-2 Overload vs Shedding Stress Test with 50%/90% Quantile Bands
-    ax = axes[0]
-    for samples, color, marker, label in [
-        (
-            high_load_ot_samples,
-            "#d62728",
-            "^",
-            "do(Loads = 1.5× Overload) [50%/90% PI]",
-        ),
-        (
-            low_load_ot_samples,
-            "#1f77b4",
-            "v",
-            "do(Loads = 0.5× Shedding) [50%/90% PI]",
-        ),
-    ]:
-        med = np.median(samples, axis=0)
-        q25, q75 = np.quantile(samples, [0.25, 0.75], axis=0)
-        q05, q95 = np.quantile(samples, [0.05, 0.95], axis=0)
-        ax.plot(
-            hours,
-            med,
-            color=color,
-            linewidth=2.1,
-            marker=marker,
-            markersize=4,
-            label=label,
-        )
-        ax.fill_between(hours, q25, q75, color=color, alpha=0.22)
-        ax.fill_between(hours, q05, q95, color=color, alpha=0.10)
+    difference = high_load_ot_samples - low_load_ot_samples
+    heading(
+        gap,
+        "How far apart are the scenarios?",
+        f"Paired mean difference over 24 hours   {difference.mean():+.1f}°C",
+    )
+    gap.axhline(0, color=GRAY, lw=1)
+    band(gap, hours, difference, ORANGE, "1.5× minus 0.5×")
+    gap.set_ylabel("Temperature difference (°C)")
+    legend(gap)
 
-    ax.plot(
-        hours,
-        obs_ot_median,
-        color="#333333",
-        linewidth=1.8,
-        linestyle=":",
-        label="Observational Forecast (median)",
+    heading(
+        event,
+        "What if load had been halved?",
+        "Orange uses history only. Teal also uses the observed day.",
     )
-    ax.set_title(
-        "1. Level-2 Load Stress Test: do(Loads) → Oil Temp", fontsize=11
-    )
-    ax.set_xlabel("Forecast Horizon (Hours)")
-    ax.set_ylabel("Predicted Oil Temperature OT (°C)")
-    ax.legend(fontsize=7.6, loc="best", frameon=True)
-    ax.grid(alpha=0.25)
+    observed = peak_obs_ot.to_numpy()
+    alternative = peak_l3_fcst.copy_dim(6)
+    event_paths(event, observed, peak_l2_fcst.copy_dim(6), alternative)
+    event.set_ylabel("Oil temperature (°C)")
 
-    # Panel 2: Physical Invariance Check (do(OT=45°C) vs do(OT=5°C))
-    ax = axes[1]
-    channels = list(forecast_differences.keys())
-    deltas = [forecast_differences[ch] for ch in channels]
-    colors = ["#1f77b4" if ch != "OT" else "#d62728" for ch in channels]
-    ax.bar(range(len(channels)), deltas, color=colors, alpha=0.88)
-    ax.set_ylim(0.0, max(deltas) * 1.15)
-    ax.set_xticks(range(len(channels)))
-    ax.set_xticklabels(channels, fontsize=9)
-    ax.set_ylabel("Mean |Δ Forecast| under do(OT=45) vs do(OT=5)")
-    ax.set_title(
-        "2. Strict lag_edges: OT Cannot Cause Grid Loads", fontsize=11
+    reduction = observed - alternative.median
+    peak = reduction.argmax()
+    heading(
+        cooling,
+        "When is the cooling largest?",
+        f"Maximum modeled reduction   {reduction[peak]:.1f}°C at hour {peak + 1}",
     )
-    for idx, val in enumerate(deltas):
-        ax.text(
-            idx,
-            val + 0.6,
-            f"{val:.2f}",
-            ha="center",
-            va="bottom",
-            fontsize=8.2,
-        )
-    ax.grid(axis="y", alpha=0.25)
-
-    # Panel 3: GluonTS SampleForecast.copy_dim().plot() on Peak-OT Day (ETTh2)
-    ax = axes[2]
-    peak_l2_fcst.copy_dim(6).plot(
-        intervals=(0.5, 0.9),
-        ax=ax,
-        color="#ff7f0e",
-        name="Level-2 do(50% Shed) [50%/90% PI]",
-    )
-    peak_l3_fcst.copy_dim(6).plot(
-        intervals=(0.5, 0.9),
-        ax=ax,
-        color="#2ca02c",
-        name="Level-3 Counterfactual (50% Shed)",
-    )
-    ax.plot(
-        peak_obs_ot.index,
-        peak_obs_ot.values,
-        color="#111111",
-        linewidth=2.2,
-        marker="o",
-        markersize=4,
-        label="Observed Factual OT",
-        zorder=5,
-    )
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
-    ax.xaxis.set_major_locator(mdates.HourLocator(interval=4))
-    ax.set_title(
-        f"3. Level-3 Counterfactual on Peak Day ({peak_date})", fontsize=11
-    )
-    ax.set_xlabel("Hour of Day")
-    ax.set_ylabel("Oil Temperature OT (°C)")
-    ax.legend(fontsize=7.6, loc="upper left", frameon=True)
-    ax.grid(alpha=0.25)
-
-    fig.suptitle(
-        "GluonTS ett_small_1h (ETTh1 & ETTh2): Physical Causal DAG over Transformer Loads → Oil Temp",
-        fontsize=13,
-        fontweight="bold",
-        y=1.01,
-    )
-    fig.tight_layout()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, bbox_inches="tight")
-    plt.close(fig)
+    cooling.bar(hours, reduction, color=TEAL, alpha=0.8)
+    cooling.axhline(0, color=GRAY, lw=1)
+    cooling.set_ylabel("Observed minus replay (°C)")
+    for ax in (stress, gap, event, cooling):
+        ax.set_xticks([1, 4, 8, 12, 16, 20, 24])
+        ax.set_xlabel("Hour of the 24-hour window")
+    save(fig, output_path)
 
 
 def main() -> None:
@@ -250,11 +193,11 @@ def main() -> None:
         "--output-plot",
         type=Path,
         default=None,
-        help="Optional path to save a 3-panel matplotlib comparison plot (PNG).",
+        help="Optional path to save a four-panel matplotlib comparison plot (PNG).",
     )
     args = parser.parse_args()
 
-    _seed_all(42)
+    pl.seed_everything(42, workers=False)
 
     mv_entries, freq = load_ett_multivariate_dataset()
     prediction_length = 24
@@ -301,6 +244,7 @@ def main() -> None:
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         estimator = CausalDAGEstimator(
+            use_inverse_cdf=True,
             freq=freq,
             prediction_length=prediction_length,
             context_length=context_length,
@@ -329,18 +273,7 @@ def main() -> None:
         )
         predictor = estimator.train(train_ds, validation_data=val_ds)
 
-        # 1. Level-1 Observational Evaluation via GluonTS evaluate_forecasts
-        obs_fcsts = list(predictor.predict(test_data.input))
-        metrics = [
-            MAE(),
-            MeanWeightedSumQuantileLoss(quantile_levels=[0.1, 0.5, 0.9]),
-        ]
-        overall_df = evaluate_forecasts(
-            obs_fcsts, test_data=test_data, metrics=metrics, axis=None
-        )
-        per_node_df = evaluate_forecasts(
-            obs_fcsts, test_data=test_data, metrics=metrics, axis=(0, 2)
-        )
+        evaluate_observations(predictor, test_data, dag)
 
         # 2. Level-2 Proportional Load Overload (1.5x) vs Shedding (0.5x) on ETTh2
         #    Proportional scaling preserves each winding's signed power-flow direction.
@@ -350,38 +283,19 @@ def main() -> None:
         etth2_inputs = [inp for inp, _ in etth2_pairs]
         etth2_obs_fcsts = list(predictor.predict(etth2_inputs))
 
-        high_load_inputs = []
-        low_load_inputs = []
-        for inp, lbl in etth2_pairs:
-            high_load_inputs.extend(
-                list(
-                    do(
-                        [inp],
-                        {
-                            ch: 1.5 * lbl["target"][i]
-                            for i, ch in enumerate(LOAD_CHANNELS)
-                        },
-                        prediction_length=prediction_length,
-                        dag=dag,
-                    )
-                )
-            )
-            low_load_inputs.extend(
-                list(
-                    do(
-                        [inp],
-                        {
-                            ch: 0.5 * lbl["target"][i]
-                            for i, ch in enumerate(LOAD_CHANNELS)
-                        },
-                        prediction_length=prediction_length,
-                        dag=dag,
-                    )
-                )
-            )
+        def loads(factor):
+            return [
+                {
+                    ch: factor * label["target"][i]
+                    for i, ch in enumerate(LOAD_CHANNELS)
+                }
+                for _, label in etth2_pairs
+            ]
 
-        fcst_high = list(predictor.predict(high_load_inputs))
-        fcst_low = list(predictor.predict(low_load_inputs))
+        fcst_high, fcst_low = paired_forecasts(
+            predictor, dag, etth2_inputs, loads(1.5), loads(0.5)
+        )
+        report_effect("Load stress on oil temperature", fcst_high, fcst_low, 6)
 
         high_load_ot_samples = np.mean(
             [f.samples[:, :, 6] for f in fcst_high], axis=0
@@ -397,27 +311,13 @@ def main() -> None:
         low_load_ot = np.median(low_load_ot_samples, axis=0)
 
         # Reverse physical invariance check: do(OT = 45) vs do(OT = 5)
-        _seed_all(123)
-        fcst_ot_hi = list(
-            predictor.predict(
-                do(
-                    etth2_inputs[:5],
-                    {"OT": 45.0},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
-        )
-        _seed_all(123)
-        fcst_ot_lo = list(
-            predictor.predict(
-                do(
-                    etth2_inputs[:5],
-                    {"OT": 5.0},
-                    prediction_length=prediction_length,
-                    dag=dag,
-                )
-            )
+        fcst_ot_hi, fcst_ot_lo = paired_forecasts(
+            predictor,
+            dag,
+            etth2_inputs[:5],
+            {"OT": 45.0},
+            {"OT": 5.0},
+            seed=123,
         )
         forecast_differences = {
             ch: float(
@@ -483,23 +383,11 @@ def main() -> None:
         peak_l2_ot = peak_l2.copy_dim(6).median
         peak_l3_ot = peak_l3.copy_dim(6).median
 
-    wql_col = "mean_weighted_sum_quantile_loss"
-    print(
-        "\n=== GluonTS `ett_small_1h` (ETTh1 & ETTh2, 7-node Physical DAG) ==="
-    )
-    print(
-        f"Level-1 Observational Overall wQL (40 rolling 24h windows): "
-        f"{overall_df[wql_col].iloc[0]:.4f}, MAE: {overall_df['MAE[0.5]'].iloc[0]:.4f}"
-    )
-    print(
-        f"  Oil Temp (OT) -> wQL: {per_node_df[wql_col].iloc[6]:.4f}, "
-        f"MAE: {per_node_df['MAE[0.5]'].iloc[6]:.4f}°C"
-    )
     print(
         "\n--- Level-2 Proportional Load Stress Test on ETTh2: do(1.5x) vs do(0.5x) ---"
     )
     print(
-        f"  Mean 24h Oil Temp: {high_load_ot.mean():.2f}°C vs {low_load_ot.mean():.2f}°C "
+        f"  24h average of median oil temperatures: {high_load_ot.mean():.2f}°C vs {low_load_ot.mean():.2f}°C "
         f"(median difference = {high_load_ot.mean() - low_load_ot.mean():+.2f}°C)"
     )
     print(
