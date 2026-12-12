@@ -126,10 +126,46 @@ At each forecast step $k = 0, \dots, H-1$, the model steps the causal transforme
 
 1. **Level 1 — Observational** (`predictor.predict(test_dataset)`): `future_interventions` is omitted (all-`NaN`), so every node is sampled naturally from $p_j(\cdot \mid h_{T+k, j}, X_{T+k, \mathrm{Pa}_G(j)})$.
 2. **Level 2 — Interventional (`do`)** (`predictor.predict(do(test_dataset, ...))`): any finite entry `future_interventions[k, j] = v` **cuts incoming edges** into node $j$ at step $k$, clamps $X_{T+k, j} = v$, and propagates the causal effect to contemporaneous descendants and future time steps using fresh Monte Carlo noise. In the confounded pricing example, `do(price = c)` samples future demand $Z_{T+k}$ naturally, breaks $Z_{T+k} \to C_{T+k}$, and evaluates $Y_{T+k}$ given $(Z_{T+k}, C_{T+k} = c)$ — computing Pearl's **backdoor adjustment / Robins' g-formula**.
-3. **Level 3 — Counterfactual (Abduction → Action → Prediction)** (`predictor.predict(counterfactual(test_pairs, ...))`): given a realized **factual** trajectory $X^{\text{obs}}_{T:T+H}$ (e.g., an unusually busy week), asks what $Y$ would have been on **that exact week** had $C$ been set to $c$:
-   - **Abduction**: teacher-forces $(X_{\text{past}}, X^{\text{obs}}_{\text{future}})$ in one parallel pass to recover each node's realized exogenous quantile $u_{T+k, j} = F^{\text{obs}}_{T+k, j}(X^{\text{obs}}_{T+k, j})$ via `cdf` for continuous heads (or posterior samples $u \sim \mathrm{Uniform}(F(x-1), F(x))$ for discrete heads such as `BernoulliOutput`, `PoissonOutput`, `NegativeBinomialOutput`; missing factual entries draw fresh $u \sim \mathrm{Uniform}(0, 1)$).
-   - **Action**: clamps intervened nodes via `do()`.
-   - **Prediction**: unrolls forward using $F^{\text{cf}, -1}_{T+k, j}(u_{T+k, j})$ (`icdf`) while holding the abducted shocks $u$ fixed, aiming to reproduce a fully observed trajectory up to numerical precision ($X^{\text{cf}} = X^{\text{obs}}$ when no intervention is applied).
+3. **Level 3 — Counterfactual** (`predictor.predict(counterfactual(test_pairs, ...))`) asks what sales would have been during a particular observed week if the price had been different.
+
+#### Abduction
+
+The model uses teacher forcing to process the history and observed forecast
+horizon together in one parallel pass.
+
+```math
+\left(X_{\mathrm{past}},\; X_{\mathrm{future}}^{\mathrm{obs}}\right)
+```
+
+For a continuous node, the factual conditional CDF (`cdf`) gives the latent
+quantile at each time step.
+
+```math
+u_{T+k,j} = F_{T+k,j}^{\mathrm{obs}}\left(X_{T+k,j}^{\mathrm{obs}}\right)
+```
+
+For an observed integer value $x$ from a Bernoulli, Poisson or negative
+binomial head, the model samples a quantile within the corresponding
+probability mass.
+
+```math
+u \sim \mathrm{Uniform}\left(F(x-1), F(x)\right)
+```
+
+Missing factual entries receive fresh uniform draws between zero and one.
+
+#### Action and prediction
+
+The model clamps intervened nodes via `do()`. For each remaining node, it
+applies the inverse conditional CDF (`icdf`) under the new history and parent
+values while keeping the abducted quantile fixed.
+
+```math
+X_{T+k,j}^{\mathrm{cf}} = \left(F_{T+k,j}^{\mathrm{cf}}\right)^{-1}\left(u_{T+k,j}\right)
+```
+
+Without an intervention, replay should reproduce a fully observed trajectory
+up to numerical precision.
 
 ---
 
