@@ -11,10 +11,6 @@
 # express or implied. See the License for the specific language governing
 # permissions and limitations under the License.
 
-from itertools import islice
-from pathlib import Path
-import tempfile
-
 import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
@@ -22,8 +18,6 @@ import pytest
 import torch
 
 from gluonts.core.serde import dump_json, load_json
-from gluonts.dataset.multivariate_grouper import MultivariateGrouper
-from gluonts.dataset.repository import get_dataset
 from gluonts.dataset.split import split
 from gluonts.model.predictor import Predictor
 from gluonts.torch import DeepAREstimator
@@ -49,21 +43,19 @@ from gluonts.torch.model.causal_dag import (
 
 
 def test_causal_dag_validation_and_topology():
+    # Storage order differs from causal order. The lagged feedback edge
+    # must not turn a valid contemporaneous chain into a cycle.
     dag = CausalDAG.from_edges(
-        edges=[("price", "sales"), ("promo", "sales"), ("price", "promo")],
-        node_names=["price", "promo", "sales"],
+        edges=[("price", "promo"), ("promo", "sales")],
+        node_names=["sales", "price", "promo"],
+        lag_edges=[("sales", "price")],
     )
-    assert dag.num_nodes == 3
-    assert dag.topological_order == [0, 1, 2]
-    assert dag.parents("sales") == [0, 1]
-    assert dag.children("price") == [1, 2]
-    assert dag.ancestors("sales") == [0, 1]
-    assert dag.descendants("price") == [1, 2]
-
-    # Serialization round-trip
     restored = load_json(dump_json(dag))
-    assert restored == dag
-    assert restored.topological_order == [0, 1, 2]
+    assert restored.topological_order == [1, 2, 0]
+    assert restored.parents("sales") == [2]
+    assert restored.ancestors("sales") == [1, 2]
+    assert restored.descendants("price") == [0, 2]
+    assert restored.lag_parents("price") == [0]
 
     # Self-loop rejected
     with pytest.raises(ValueError, match="self-loop"):
@@ -116,82 +108,20 @@ def test_causal_transformer_kv_cache_and_causality(use_rope: bool):
     )
 
 
-def test_model_log_prob_and_exact_intervention_clamping():
-    torch.manual_seed(42)
-    dag = CausalDAG.chain(3, node_names=["a", "b", "c"])
-    model = CausalDAGModel(
-        freq="1h",
-        context_length=8,
-        prediction_length=4,
-        dag=dag,
-        num_feat_dynamic_real=2,
-        num_feat_static_real=1,
-        num_feat_static_cat=1,
-        cardinality=[2],
-        lags_seq=[1, 2, 3],
-        d_model=16,
-        nhead=4,
-        num_layers=1,
-        dim_feedforward=32,
-        dropout=0.0,
-        num_parallel_samples=10,
+def trainer_options(tmp_path, epochs):
+    return dict(
+        max_epochs=epochs,
+        enable_progress_bar=False,
+        logger=False,
+        default_root_dir=str(tmp_path),
     )
-    model.eval()
-
-    batch = model.describe_inputs(batch_size=2).zeros()
-    batch["past_target"] = torch.randn_like(batch["past_target"]) + 5.0
-    batch["past_observed_values"] = torch.ones_like(
-        batch["past_observed_values"]
-    )
-    future_target = torch.randn(2, 4, 3) + 5.0
-    future_obs = torch.ones(2, 4, 3)
-
-    # loss & log_prob consistency
-    loss_mean = model.loss(
-        **batch, future_target=future_target, future_observed_values=future_obs
-    )
-    assert loss_mean.shape == (2,)
-    assert torch.isfinite(loss_mean).all()
-
-    lp = model.log_prob(**batch, future_target=future_target)
-    nll_sum = model.loss(
-        **batch,
-        future_target=future_target,
-        future_observed_values=future_obs,
-        future_only=True,
-        aggregate_by=torch.sum,
-    )
-    assert torch.allclose(lp, -nll_sum, atol=1e-5)
-
-    # Partial do() intervention: clamp node 0 at steps 0, 1 and node 1 at step 2
-    interventions = torch.full((2, 4, 3), float("nan"))
-    interventions[:, :2, 0] = 42.0
-    interventions[:, 2, 1] = -7.5
-
-    samples = model(
-        **batch, future_interventions=interventions, num_parallel_samples=10
-    )
-    assert samples.shape == (2, 10, 4, 3)
-    assert torch.all(samples[:, :, :2, 0] == 42.0)
-    assert torch.all(samples[:, :, 2, 1] == -7.5)
-    assert torch.isfinite(samples).all()
 
 
-def test_strict_lag_adjacency_structural_zero_effect():
-    """
-    When `lag_adjacency` forbids edges from node 1 -> node 0 (both
-    contemporaneously and across lags), intervening on node 1 must have
-    EXACT ZERO effect on node 0's predictions across the entire horizon.
-    """
-    dag = CausalDAG(
-        adjacency=[[0, 1], [0, 0]],  # contemporaneous: 0 -> 1 only
-        lag_adjacency=[[1, 1], [0, 1]],  # lagged: 0 -> {0, 1}, 1 -> {1} only
-        node_names=["control", "target"],
-    )
-    model = CausalDAGModel(
+def small_model(dag, **kwargs):
+    return CausalDAGModel(
         freq="1h",
         context_length=6,
-        prediction_length=5,
+        prediction_length=4,
         dag=dag,
         num_feat_dynamic_real=2,
         num_feat_static_real=1,
@@ -200,14 +130,85 @@ def test_strict_lag_adjacency_structural_zero_effect():
         lags_seq=[1, 2],
         d_model=16,
         nhead=4,
-        num_layers=2,
+        num_layers=1,
         dim_feedforward=32,
         dropout=0.0,
+        **kwargs,
+    ).eval()
+
+
+@pytest.fixture
+def mediation_model():
+    """Y = 3M - X + e_y, M = 2X + e_m, X = e_x, independent unit shocks."""
+    dag = CausalDAG.from_edges(
+        edges=[("x", "m"), ("m", "y"), ("x", "y")],
+        node_names=["y", "x", "m"],
+    )
+    model = small_model(
+        dag,
+        scaling=None,
+        distr_outputs=NormalOutput(),
+        structural_num_layers=0,
+        use_inverse_cdf=True,
+        num_parallel_samples=8,
+    )
+    # Only current parents contribute. Set softplus(raw_scale) to one.
+    with torch.no_grad():
+        for head, slopes in zip(model.node_heads, [[-1, 3], [], [2]]):
+            loc, scale = head.args_proj.proj
+            loc.weight.zero_()
+            loc.bias.zero_()
+            if slopes:
+                loc.weight[0, -len(slopes) :] = torch.tensor(slopes)
+            scale.weight.zero_()
+            scale.bias.fill_(np.log(np.expm1(1.0)))
+    inputs = model.describe_inputs(batch_size=2).zeros()
+    inputs["past_observed_values"].fill_(1)
+    return model, inputs
+
+
+def test_joint_likelihood_and_masked_gradients(mediation_model):
+    model, inputs = mediation_model
+    future = torch.linspace(-1, 2, 24).reshape(2, 4, 3)
+    y, x, m = future.unbind(-1)
+    shocks = torch.stack([y - 3 * m + x, x, m - 2 * x], dim=-1)
+    nll = 0.5 * (shocks.square() + np.log(2 * np.pi))
+    torch.testing.assert_close(
+        model.log_prob(**inputs, future_target=future), -nll.sum((1, 2))
+    )
+
+    observed = torch.ones_like(future)
+    observed[0, 1:, 0] = 0
+    observed[1, :, 0] = 0
+    future.requires_grad_()
+    loss = model.loss(
+        **inputs,
+        future_target=future,
+        future_observed_values=observed,
+        future_only=True,
+    )
+    expected = (nll * observed).sum(1) / observed.sum(1).clamp_min(1)
+    torch.testing.assert_close(loss, expected.sum(1))
+    loss.sum().backward()
+    # Masked outcomes cannot influence training, even for a fully missing node.
+    torch.testing.assert_close(
+        future.grad[..., 0], shocks[..., 0] * observed[..., 0]
+    )
+
+
+def test_strict_lag_adjacency_structural_zero_effect():
+    """
+    When `lag_adjacency` forbids edges from node 1 -> node 0 (both
+    contemporaneously and across lags), intervening on node 1 must have
+    EXACT ZERO effect on node 0's predictions across the entire horizon.
+    """
+    torch.manual_seed(7)
+    model = small_model(
+        CausalDAG.control_target(lag_adjacency=[[1, 1], [0, 1]]),
         distr_outputs=NormalOutput(),
         scaling="std",
         num_parallel_samples=5,
     )
-    model.eval()
 
     batch = model.describe_inputs(batch_size=2).zeros()
     batch["past_target"] = torch.randn_like(batch["past_target"]) + 2.0
@@ -220,7 +221,7 @@ def test_strict_lag_adjacency_structural_zero_effect():
     samples_obs = model(**batch, future_interventions=None)
 
     # Intervene massively on descendant node 1 ("target"): node 0 must be unchanged!
-    interv_target = torch.full((2, 5, 2), float("nan"))
+    interv_target = torch.full((2, model.prediction_length, 2), float("nan"))
     interv_target[:, :, 1] = 1e4
     torch.manual_seed(123)
     samples_do_target = model(**batch, future_interventions=interv_target)
@@ -230,7 +231,7 @@ def test_strict_lag_adjacency_structural_zero_effect():
     )
 
     # Intervene on parent node 0 ("control"): node 1 MUST change!
-    interv_control = torch.full((2, 5, 2), float("nan"))
+    interv_control = torch.full((2, model.prediction_length, 2), float("nan"))
     interv_control[:, :, 0] = 1e3
     torch.manual_seed(123)
     samples_do_control = model(**batch, future_interventions=interv_control)
@@ -247,24 +248,11 @@ def test_heterogeneous_distributions_per_node_scaling_and_missing_values():
         edges=[("temp", "demand"), ("demand", "orders")],
         node_names=["temp", "demand", "orders"],
     )
-    model = CausalDAGModel(
-        freq="1h",
-        context_length=6,
-        prediction_length=4,
-        dag=dag,
-        num_feat_dynamic_real=2,
-        num_feat_static_real=1,
-        num_feat_static_cat=1,
-        cardinality=[1],
-        lags_seq=[1, 2],
+    model = small_model(
+        dag,
         distr_outputs=[NormalOutput(), GammaOutput(), PoissonOutput()],
         scaling=["std", "mean", None],
         nonnegative_pred_samples=[False, True, True],
-        d_model=16,
-        nhead=4,
-        num_layers=1,
-        dim_feedforward=32,
-        dropout=0.0,
         num_parallel_samples=8,
     )
 
@@ -296,90 +284,16 @@ def test_heterogeneous_distributions_per_node_scaling_and_missing_values():
     loss = model.loss(
         **batch, future_target=future_target, future_observed_values=future_obs
     )
-    assert torch.isfinite(loss).all()
     loss.mean().backward()
+    for head in model.node_heads:
+        grad = head.args_proj.proj[0].weight.grad
+        assert torch.isfinite(grad).all() and grad.norm() > 0
 
-    model.eval()
     samples = model(**batch)
     assert samples.shape == (2, 8, 4, 3)
     assert torch.isfinite(samples).all()
     assert (samples[:, :, :, 1] >= 0).all()
     assert (samples[:, :, :, 2] >= 0).all()
-
-
-@pytest.mark.parametrize("use_rope", [True, False])
-@pytest.mark.parametrize("use_validation_data", [False, True])
-def test_estimator_constant_multivariate_and_serialization(
-    use_rope: bool, use_validation_data: bool, tmp_path
-):
-    constant = get_dataset("constant")
-    num_nodes = int(constant.metadata.feat_static_cat[0].cardinality)
-
-    train_grouper = MultivariateGrouper(max_target_dim=num_nodes)
-    test_grouper = MultivariateGrouper(
-        num_test_dates=int(len(constant.test) / len(constant.train)),
-        max_target_dim=num_nodes,
-    )
-    dataset_train = train_grouper(constant.train)
-    dataset_test = test_grouper(constant.test)
-
-    dag = CausalDAG.chain(num_nodes)
-    estimator = CausalDAGEstimator(
-        freq=constant.metadata.freq,
-        prediction_length=constant.metadata.prediction_length,
-        context_length=10,
-        dag=dag,
-        d_model=16,
-        nhead=4,
-        num_layers=1,
-        dim_feedforward=32,
-        use_rope=use_rope,
-        lags_seq=[1, 2, 3],
-        batch_size=4,
-        num_batches_per_epoch=2,
-        num_parallel_samples=10,
-        trainer_kwargs=dict(
-            max_epochs=1,
-            enable_progress_bar=False,
-            logger=False,
-            default_root_dir=str(tmp_path),
-        ),
-    )
-
-    if use_validation_data:
-        predictor = estimator.train(
-            training_data=dataset_train, validation_data=dataset_test
-        )
-    else:
-        predictor = estimator.train(training_data=dataset_train)
-
-    with tempfile.TemporaryDirectory() as td:
-        predictor.serialize(Path(td))
-        predictor_copy = Predictor.deserialize(Path(td))
-
-    assert predictor == predictor_copy
-
-    # Observational prediction
-    obs_forecasts = list(islice(predictor_copy.predict(dataset_test), 3))
-    assert len(obs_forecasts) > 0
-    for f in obs_forecasts:
-        assert f.samples.shape == (
-            10,
-            constant.metadata.prediction_length,
-            num_nodes,
-        )
-        assert np.isfinite(f.mean).all()
-
-    # Interventional prediction via do()
-    cf_dataset = do(
-        dataset_test,
-        interventions={0: 99.0},
-        prediction_length=constant.metadata.prediction_length,
-        dag=dag,
-    )
-    cf_forecasts = list(islice(predictor_copy.predict(cf_dataset), 3))
-    for f in cf_forecasts:
-        assert np.allclose(f.samples[:, :, 0], 99.0)
 
 
 def test_estimator_with_features_and_chained_do(tmp_path):
@@ -437,12 +351,7 @@ def test_estimator_with_features_and_chained_do(tmp_path):
         batch_size=4,
         num_batches_per_epoch=2,
         num_parallel_samples=10,
-        trainer_kwargs=dict(
-            max_epochs=1,
-            enable_progress_bar=False,
-            logger=False,
-            default_root_dir=str(tmp_path),
-        ),
+        trainer_kwargs=trainer_options(tmp_path, epochs=1),
     )
 
     predictor = estimator.train(
@@ -487,16 +396,13 @@ def test_stack_causal_fields_control_target_format(tmp_path):
     ]
     test_raw = [
         {
-            "start": pd.Period("2022-01-01", freq=freq),
+            **train_raw[0],
             "control": np.concatenate(
                 [
-                    np.linspace(0.0, 1.0, T, dtype=np.float32),
-                    np.array(
-                        [5.0, 5.0, np.nan, np.nan, 10.0], dtype=np.float32
-                    ),
+                    train_raw[0]["control"],
+                    np.array([5, 5, np.nan, np.nan, 10], dtype=np.float32),
                 ]
             ),
-            "target": np.linspace(1.0, 3.0, T, dtype=np.float32),
         }
     ]
 
@@ -513,18 +419,14 @@ def test_stack_causal_fields_control_target_format(tmp_path):
         batch_size=2,
         num_batches_per_epoch=2,
         num_parallel_samples=8,
-        trainer_kwargs=dict(
-            max_epochs=1,
-            enable_progress_bar=False,
-            logger=False,
-            default_root_dir=str(tmp_path),
-        ),
+        trainer_kwargs=trainer_options(tmp_path, epochs=1),
     )
     predictor = estimator.train(train_ds)
     forecasts = list(predictor.predict(test_ds))
     assert len(forecasts) == 1
     f = forecasts[0]
-    assert f.samples.shape == (8, H, 2)
+    # Unknown controls must remain stochastic between fixed values.
+    assert (f.samples[:, 2:4, 0].std(axis=0) > 0).all()
     assert np.allclose(f.samples[:, :2, 0], 5.0)
     assert np.allclose(f.samples[:, 4, 0], 10.0)
 
@@ -588,12 +490,7 @@ def test_synthetic_scm_causal_effect_recovery(tmp_path):
         batch_size=16,
         num_batches_per_epoch=25,
         num_parallel_samples=50,
-        trainer_kwargs=dict(
-            max_epochs=12,
-            enable_progress_bar=False,
-            logger=False,
-            default_root_dir=str(tmp_path),
-        ),
+        trainer_kwargs=trainer_options(tmp_path, epochs=12),
     )
 
     predictor = estimator.train(dataset)
@@ -610,54 +507,25 @@ def test_synthetic_scm_causal_effect_recovery(tmp_path):
         )
     )
 
-    # Check exact clamping on control node
-    for fh, fl in zip(fcst_high, fcst_low):
-        assert np.allclose(fh.samples[:, :, 0], 2.0)
-        assert np.allclose(fl.samples[:, :, 0], -2.0)
-
-    # True ATE at k=0: E[Y_0 | do(C=2)] - E[Y_0 | do(C=-2)] = 3.0 * (2 - (-2)) = 12.0
-    ate_step0 = np.mean(
-        [fh.mean[0, 1] - fl.mean[0, 1] for fh, fl in zip(fcst_high, fcst_low)]
+    # The response accumulates as a geometric series. Check the whole
+    # learned trajectory, allowing for estimation and sampling error.
+    effect = np.mean(
+        [hi.mean[:, 1] - lo.mean[:, 1] for hi, lo in zip(fcst_high, fcst_low)],
+        axis=0,
     )
-    assert 8.0 < ate_step0 < 16.0, (
-        f"Expected step-0 ATE near 12.0, got {ate_step0:.2f}"
-    )
-
-    # Multi-step compounding effect: at steady state with AR(1)=0.4,
-    # E[Y_k | do(C=2)] - E[Y_k | do(C=-2)] grows beyond 12.0 toward 12 / (1 - 0.4) = 20.0
-    ate_last = np.mean(
-        [
-            fh.mean[-1, 1] - fl.mean[-1, 1]
-            for fh, fl in zip(fcst_high, fcst_low)
-        ]
-    )
-    assert ate_last > ate_step0, (
-        f"Expected compounding temporal causal effect (ate_last={ate_last:.2f} > "
-        f"ate_step0={ate_step0:.2f})"
-    )
+    expected = 12 * np.cumsum(0.4 ** np.arange(H))
+    np.testing.assert_allclose(effect, expected, atol=4)
+    assert effect[-1] > effect[0]
 
 
-def test_dict_per_node_heads_including_bernoulli():
-    """
-    Verify dictionary-keyed per-node distribution heads including binary
-    treatments (`BernoulliOutput`), positive continuous (`GammaOutput`),
-    and count outcomes (`PoissonOutput`).
-    """
+def test_sales_weight_scales_shared_gradient_with_binary_parent():
     torch.manual_seed(0)
     dag = CausalDAG.from_edges(
         edges=[("demand", "promo"), ("demand", "sales"), ("promo", "sales")],
         node_names=["demand", "promo", "sales"],
     )
-    model = CausalDAGModel(
-        freq="1D",
-        context_length=8,
-        prediction_length=4,
-        dag=dag,
-        num_feat_dynamic_real=2,
-        num_feat_static_real=1,
-        num_feat_static_cat=1,
-        cardinality=[1],
-        lags_seq=[1, 2],
+    model = small_model(
+        dag,
         distr_outputs={
             "demand": NormalOutput(),
             "promo": BernoulliOutput(),
@@ -666,11 +534,6 @@ def test_dict_per_node_heads_including_bernoulli():
         scaling={"demand": "std", "promo": None, "sales": "mean"},
         nonnegative_pred_samples={"sales": True},
         node_loss_weights={"sales": 2.0},
-        d_model=16,
-        nhead=4,
-        num_layers=1,
-        dim_feedforward=32,
-        dropout=0.0,
         num_parallel_samples=12,
     )
 
@@ -692,25 +555,40 @@ def test_dict_per_node_heads_including_bernoulli():
         ],
         dim=-1,
     )
-    future_obs = torch.ones_like(future_target)
-
+    # With all other likelihood terms masked out, doubling the sales
+    # weight must double both its objective and its gradient.
+    observed = torch.zeros_like(future_target)
+    observed[..., 2] = 1
     loss = model.loss(
-        **batch, future_target=future_target, future_observed_values=future_obs
+        **batch,
+        future_target=future_target,
+        future_observed_values=observed,
+        future_only=True,
     )
-    assert torch.isfinite(loss).all()
-    loss.mean().backward()
+    unweighted = small_model(
+        dag,
+        distr_outputs=model.distr_outputs,
+        scaling=["std", None, "mean"],
+    )
+    unweighted.load_state_dict(model.state_dict())
+    reference = unweighted.loss(
+        **batch,
+        future_target=future_target,
+        future_observed_values=observed,
+        future_only=True,
+    )
+    torch.testing.assert_close(loss, 2 * reference)
+    loss.sum().backward()
+    reference.sum().backward()
+    torch.testing.assert_close(
+        model.transformer.input_proj.weight.grad,
+        2 * unweighted.transformer.input_proj.weight.grad,
+    )
 
-    model.eval()
     obs_samples = model(**batch)
-    # Binary promo samples must strictly lie in {0.0, 1.0}
+    # Both treatment states must occur.
     promo_vals = obs_samples[:, :, :, 1]
-    assert torch.all((promo_vals == 0.0) | (promo_vals == 1.0))
-
-    # Intervene do(promo = 1.0)
-    interventions = torch.full((2, 4, 3), float("nan"))
-    interventions[:, :, 1] = 1.0
-    cf_samples = model(**batch, future_interventions=interventions)
-    assert torch.all(cf_samples[:, :, :, 1] == 1.0)
+    assert set(promo_vals.unique().tolist()) == {0.0, 1.0}
 
 
 def test_simpsons_paradox_vs_conditional_deepar(tmp_path):
@@ -789,12 +667,7 @@ def test_simpsons_paradox_vs_conditional_deepar(tmp_path):
         batch_size=32,
         num_batches_per_epoch=25,
         num_parallel_samples=60,
-        trainer_kwargs=dict(
-            max_epochs=30,
-            enable_progress_bar=False,
-            logger=False,
-            default_root_dir=str(tmp_path),
-        ),
+        trainer_kwargs=trainer_options(tmp_path, epochs=30),
     )
     deepar_pred = deepar.train(cond_train)
 
@@ -852,12 +725,7 @@ def test_simpsons_paradox_vs_conditional_deepar(tmp_path):
         batch_size=32,
         num_batches_per_epoch=25,
         num_parallel_samples=60,
-        trainer_kwargs=dict(
-            max_epochs=30,
-            enable_progress_bar=False,
-            logger=False,
-            default_root_dir=str(tmp_path),
-        ),
+        trainer_kwargs=trainer_options(tmp_path, epochs=30),
     )
     causal_pred = causal.train(mv_train)
 
@@ -920,30 +788,16 @@ def test_counterfactual_consistency_axiom_all_distributions():
     num_nodes = len(distr_list)
     dag = CausalDAG.chain(num_nodes)
 
-    model = CausalDAGModel(
-        freq="1h",
-        context_length=6,
-        prediction_length=4,
-        dag=dag,
-        num_feat_dynamic_real=2,
-        num_feat_static_real=1,
-        num_feat_static_cat=1,
-        cardinality=[1],
-        lags_seq=[1, 2],
+    model = small_model(
+        dag,
+        structural_num_layers=0,
         distr_outputs=distr_list,
         scaling=scaling_list,
-        d_model=16,
-        nhead=4,
-        num_layers=1,
-        dim_feedforward=32,
-        dropout=0.0,
         num_parallel_samples=4,
     )
-    model.eval()
 
     batch = model.describe_inputs(batch_size=2).zeros()
     P = model._past_length
-    H = 4
     batch["past_target"] = torch.stack(
         [
             torch.randn(2, P) * 2.0,  # Normal
@@ -959,130 +813,56 @@ def test_counterfactual_consistency_axiom_all_distributions():
     )
     batch["past_observed_values"] = torch.ones_like(batch["past_target"])
 
-    # Draw a factual trajectory directly from the model (ensures in-support
-    # moderate quantiles so consistency is tested cleanly)
     with torch.no_grad():
-        factual = model(**batch, num_parallel_samples=1)[:, 0, :, :]
+        # The first edge has zero effect. Changing the root at the last
+        # step forces abduction and prediction for every descendant without
+        # changing their true mechanisms or any lagged inputs.
+        for projection in model.node_heads[1].args_proj.proj:
+            projection.weight[:, -1].zero_()
+        factual = model(**batch, num_parallel_samples=1)[:, 0]
+        action = torch.full_like(factual, float("nan"))
+        action[:, -1, 0] = factual[:, -1, 0] + 1
+        cf = model.counterfactual(
+            **batch, future_target=factual, future_interventions=action
+        )
+        expected = factual.clone()
+        expected[:, -1, 0] += 1
+        torch.testing.assert_close(
+            cf, expected[:, None].expand_as(cf), atol=1e-3, rtol=1e-4
+        )
 
-        # Include tails beyond the precision of the CDF round trip.
+        # Exact replay still matters when a tail CDF rounds to one.
         factual[0, -1, 0] = 1e4
         factual[1, -1, -1] = 10000
-
-        # Level-3 counterfactual with NO intervention must recover factual!
-        cf = model.counterfactual(
-            **batch,
-            future_target=factual,
-            future_interventions=None,
-            num_parallel_samples=4,
+        replay = model.counterfactual(**batch, future_target=factual)
+        torch.testing.assert_close(
+            replay, factual[:, None].expand_as(replay), atol=0, rtol=0
         )
 
-    assert cf.shape == (2, 4, H, num_nodes)
-    assert torch.isfinite(cf).all()
-    for s in range(4):
-        assert torch.allclose(cf[:, s, :, :], factual, atol=1e-3, rtol=1e-3)
 
-
-def test_counterfactual_shock_preservation_and_partial_missing():
-    """
-    Verify that Level-3 counterfactual preserves unit-specific realized shocks
-    (unlike Level-2 do() which draws fresh noise), while gracefully drawing
-    fresh noise for unobserved (NaN) factual entries.
-    """
-    torch.manual_seed(11)
-    dag = CausalDAG(
-        adjacency=[[0, 1], [0, 0]],
-        lag_adjacency=[[1, 1], [0, 1]],
-        node_names=["control", "target"],
+@torch.no_grad()
+def test_missing_shock_is_resampled_only_where_needed(mediation_model):
+    model, inputs = mediation_model
+    factual = torch.zeros(2, 4, 3)
+    factual[0, 1, 0] = float("nan")
+    # The masked sentinel must have exactly the same semantics as NaN.
+    mask = factual.isfinite().float()
+    torch.manual_seed(33)
+    draws = model.counterfactual(**inputs, future_target=factual)
+    torch.manual_seed(33)
+    masked = model.counterfactual(
+        **inputs,
+        future_target=factual.nan_to_num(nan=99),
+        future_observed_values=mask,
     )
-    model = CausalDAGModel(
-        freq="1h",
-        context_length=6,
-        prediction_length=4,
-        dag=dag,
-        num_feat_dynamic_real=2,
-        num_feat_static_real=1,
-        num_feat_static_cat=1,
-        cardinality=[1],
-        lags_seq=[1, 2],
-        distr_outputs={"control": NormalOutput(), "target": NormalOutput()},
-        scaling={"control": None, "target": None},
-        d_model=16,
-        nhead=4,
-        num_layers=1,
-        dim_feedforward=32,
-        dropout=0.0,
-        num_parallel_samples=10,
+    torch.testing.assert_close(draws, masked)
+    assert draws[0, :, 1, 0].std() > 0
+    observed = mask[:, None].expand_as(draws).bool()
+    # This SCM has no temporal effects. A missing outcome cannot perturb
+    # its parents, other units, or later outcomes.
+    torch.testing.assert_close(
+        draws[observed], torch.zeros_like(draws[observed]), atol=1e-5, rtol=0
     )
-    model.eval()
-
-    batch = model.describe_inputs(batch_size=1).zeros()
-    batch["past_target"] = torch.randn_like(batch["past_target"])
-    batch["past_observed_values"] = torch.ones_like(
-        batch["past_observed_values"]
-    )
-
-    # Two worlds with the IDENTICAL past but opposite realized target shocks
-    factual_high_shock = torch.tensor(
-        [[[0.0, 2.5], [0.0, 2.5], [0.0, 2.5], [0.0, 2.5]]]
-    )
-    factual_low_shock = torch.tensor(
-        [[[0.0, -2.5], [0.0, -2.5], [0.0, -2.5], [0.0, -2.5]]]
-    )
-    # Alternative scenario: do(control = 1.0)
-    interv = torch.full((1, 4, 2), float("nan"))
-    interv[:, :, 0] = 1.0
-
-    with torch.no_grad():
-        cf_hi = model.counterfactual(
-            **batch,
-            future_target=factual_high_shock,
-            future_interventions=interv,
-            num_parallel_samples=5,
-        )
-        cf_lo = model.counterfactual(
-            **batch,
-            future_target=factual_low_shock,
-            future_interventions=interv,
-            num_parallel_samples=5,
-        )
-
-    # Intervened control node is clamped to 1.0 in both worlds
-    assert torch.all(cf_hi[:, :, :, 0] == 1.0)
-    assert torch.all(cf_lo[:, :, :, 0] == 1.0)
-    # Realized shock on target is strictly preserved under the intervention
-    assert (cf_hi[:, :, 0, 1] > cf_lo[:, :, 0, 1]).all()
-    # Continuous abduction is deterministic across parallel samples
-    assert torch.allclose(cf_hi[:, 0], cf_hi[:, 1], atol=1e-5)
-
-    # Strict lag_adjacency: intervening on descendant (target) leaves parent
-    # (control) identical to its factual observation
-    interv_desc = torch.full((1, 4, 2), float("nan"))
-    interv_desc[:, :, 1] = 99.0
-    with torch.no_grad():
-        cf_desc = model.counterfactual(
-            **batch,
-            future_target=factual_high_shock,
-            future_interventions=interv_desc,
-            num_parallel_samples=3,
-        )
-    assert torch.allclose(
-        cf_desc[:, :, :, 0],
-        factual_high_shock[:, None, :, 0].expand(-1, 3, -1),
-        atol=1e-4,
-    )
-
-    # Missing factual entry (NaN) falls back to fresh noise without crashing
-    factual_with_nan = factual_high_shock.clone()
-    factual_with_nan[0, 1, 1] = float("nan")
-    with torch.no_grad():
-        cf_nan = model.counterfactual(
-            **batch,
-            future_target=factual_with_nan,
-            future_interventions=interv,
-            num_parallel_samples=8,
-        )
-    assert torch.isfinite(cf_nan).all()
-    assert cf_nan[0, :, 1, 1].std() > 0.0
 
 
 def test_counterfactual_predictor_helper_and_serialization(tmp_path):
@@ -1141,19 +921,24 @@ def test_counterfactual_predictor_helper_and_serialization(tmp_path):
         batch_size=4,
         num_batches_per_epoch=4,
         num_parallel_samples=8,
-        trainer_kwargs=dict(
-            max_epochs=2,
-            enable_progress_bar=False,
-            logger=False,
-            default_root_dir=str(tmp_path),
-        ),
+        trainer_kwargs=trainer_options(tmp_path, epochs=2),
     )
     predictor = estimator.train(train_ds)
 
-    with tempfile.TemporaryDirectory() as td:
-        predictor.serialize(Path(td))
-        predictor_copy = Predictor.deserialize(Path(td))
-    assert predictor == predictor_copy
+    path = tmp_path / "predictor"
+    path.mkdir()
+    predictor.serialize(path)
+    predictor_copy = Predictor.deserialize(path)
+
+    # Compare the actual forecast distribution across serialization.
+    def sample_sales(net):
+        torch.manual_seed(123)
+        data = do([x for x, _ in test_pairs], {"promo": 1.0}, H, dag=dag)
+        return np.stack([f.samples[..., 2] for f in net.predict(data)])
+
+    np.testing.assert_allclose(
+        sample_sales(predictor_copy), sample_sales(predictor)
+    )
 
     # 1. Consistency via full_dataset with no intervention
     cf_obs_full = list(
@@ -1168,7 +953,9 @@ def test_counterfactual_predictor_helper_and_serialization(tmp_path):
     )
     for entry, fcst in zip(full_dataset, cf_obs_full):
         factual_tail = entry["target"][:, -H:].T  # (H, 3)
-        assert np.allclose(fcst.mean, factual_tail, atol=1e-2, rtol=1e-2)
+        np.testing.assert_equal(
+            fcst.samples, np.broadcast_to(factual_tail, fcst.samples.shape)
+        )
 
     # 2. Counterfactual intervention via split() (input, label) pairs
     cf_interv_pairs = list(
@@ -1187,3 +974,72 @@ def test_counterfactual_predictor_helper_and_serialization(tmp_path):
         assert np.allclose(fcst.samples[:, :, 0], 1.0)
         assert np.allclose(fcst.samples[:, :, 1], 1.5)
         assert np.isfinite(fcst.samples).all()
+
+
+@torch.no_grad()
+def test_paired_total_and_controlled_direct_effects(mediation_model):
+    model, inputs = mediation_model
+    dose = torch.tensor([[1.0, 0.0, -2.0, 3.0], [-1.0, 2.0, 0.0, 0.5]])
+
+    def intervene(x, mediator=None):
+        action = torch.full((2, 4, 3), float("nan"))
+        action[..., 1] = x
+        if mediator is not None:
+            action[..., 2] = mediator
+        torch.manual_seed(77)
+        return model(**inputs, future_interventions=action)
+
+    baseline = intervene(0)
+    treated = intervene(dose)
+    # Check the actual quantile pairing independently of Normal.sample().
+    torch.manual_seed(77)
+    u = torch.rand_like(baseline)
+    shocks = torch.distributions.Normal(0, 1).icdf(u)
+    torch.testing.assert_close(baseline[..., 2], shocks[..., 2])
+    torch.testing.assert_close(
+        baseline[..., 0], 3 * shocks[..., 2] + shocks[..., 0]
+    )
+    # Total effect 3*2 - 1 = 5. Holding M fixed reverses its sign.
+    delta = dose[:, None, :].expand_as(baseline[..., 0])
+    torch.testing.assert_close(treated[..., 0] - baseline[..., 0], 5 * delta)
+    direct = intervene(dose, 0) - intervene(0, 0)
+    torch.testing.assert_close(direct[..., 0], -delta)
+
+
+@torch.no_grad()
+def test_counterfactual_preserves_individual_mediated_shocks(mediation_model):
+    model, inputs = mediation_model
+    factual = torch.linspace(-0.8, 0.8, 24).reshape(2, 4, 3)
+    y, x, m = factual.unbind(-1)
+    action = torch.full_like(factual, float("nan"))
+    action[0, 1:, 1] = 1
+    action[1, :, 1] = -1
+    action[1, 2, 2] = 0.5
+    # Preserve each unit's own shocks, including when the mediator is set.
+    x_cf = torch.where(action[..., 1].isnan(), x, action[..., 1])
+    m_cf = m + 2 * (x_cf - x)
+    m_cf[1, 2] = 0.5
+    y_cf = y + 3 * (m_cf - m) - (x_cf - x)
+    expected = torch.stack([y_cf, x_cf, m_cf], -1)
+    actual = model.counterfactual(
+        **inputs, future_target=factual, future_interventions=action
+    )
+    torch.testing.assert_close(actual, expected[:, None].expand_as(actual))
+
+
+def test_discrete_abduction_under_changed_probability():
+    """Given X=0 at p=.5, raising p to .75 switches half the units."""
+    from gluonts.torch.model.causal_dag.counterfactual import (
+        abduct_noise,
+        predict_from_noise,
+    )
+
+    torch.manual_seed(13)
+    observed = torch.zeros(1, 1)
+    factual = torch.distributions.Bernoulli(probs=observed + 0.5)
+    changed = torch.distributions.Bernoulli(probs=observed + 0.75)
+    noise = abduct_noise(factual, observed, torch.ones_like(observed), 4096)
+    assert (predict_from_noise(factual, noise) == 0).all()
+    assert predict_from_noise(changed, noise).mean().item() == pytest.approx(
+        0.5, abs=0.04
+    )

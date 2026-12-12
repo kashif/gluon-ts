@@ -39,6 +39,7 @@ import tempfile
 import lightning.pytorch as pl
 import numpy as np
 import pandas as pd
+import torch
 
 from gluonts.dataset.split import split
 from gluonts.evaluation import (
@@ -532,6 +533,7 @@ def main() -> None:
             ],
         )
         causal_estimator = CausalDAGEstimator(
+            use_inverse_cdf=True,
             freq=freq,
             prediction_length=prediction_length,
             context_length=16,
@@ -554,7 +556,7 @@ def main() -> None:
             num_batches_per_epoch=30,
             num_parallel_samples=100,
             trainer_kwargs=dict(
-                max_epochs=30,
+                max_epochs=150,
                 enable_progress_bar=False,
                 logger=False,
                 default_root_dir=f"{tmp_dir}/causal_dag",
@@ -571,6 +573,8 @@ def main() -> None:
         )
 
         # Interventional what-if queries using Pearl's do()
+        # Share exogenous quantiles across the two price scenarios.
+        torch.manual_seed(77)
         causal_high = list(
             causal_predictor.predict(
                 do(
@@ -581,6 +585,7 @@ def main() -> None:
                 )
             )
         )
+        torch.manual_seed(77)
         causal_low = list(
             causal_predictor.predict(
                 do(

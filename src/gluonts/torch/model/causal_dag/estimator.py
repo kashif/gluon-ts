@@ -153,6 +153,10 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         Dimension of the embeddings for categorical features.
     num_parallel_samples
         Number of evaluation samples per time series during inference.
+    use_inverse_cdf
+        Sample from uniform quantiles during forecasting. Reset the seed
+        before each scenario with the same batch order and sample count
+        to share random draws. Requires inverse CDF support for all heads.
     nonnegative_pred_samples
         Whether to clamp sampled (non-intervened) predictions to be
         non-negative (single ``bool`` or list of ``K`` booleans).
@@ -232,6 +236,7 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         train_sampler: Optional[InstanceSampler] = None,
         validation_sampler: Optional[InstanceSampler] = None,
         lead_time: int = 0,
+        use_inverse_cdf: bool = False,
     ) -> None:
         default_trainer_kwargs = {
             "max_epochs": 100,
@@ -295,6 +300,7 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         )
         self.embedding_dimension = embedding_dimension
         self.num_parallel_samples = num_parallel_samples
+        self.use_inverse_cdf = use_inverse_cdf
         self.nonnegative_pred_samples: List[bool] = [
             bool(flag)
             for flag in dag.resolve_per_node(
@@ -513,6 +519,7 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
                 "node_loss_weights": self.node_loss_weights,
                 "lags_seq": self.lags_seq,
                 "num_parallel_samples": self.num_parallel_samples,
+                "use_inverse_cdf": self.use_inverse_cdf,
                 "nonnegative_pred_samples": self.nonnegative_pred_samples,
             },
         )

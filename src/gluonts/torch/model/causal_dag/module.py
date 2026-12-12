@@ -205,6 +205,10 @@ class CausalDAGModel(nn.Module):
         List of 1-indexed lag indices (e.g., ``[1, 2, 24]``).
     num_parallel_samples
         Default number of Monte Carlo sample paths to draw in ``forward``.
+    use_inverse_cdf
+        Sample from uniform quantiles during forecasting. Reset the seed
+        before each scenario with the same batch order and sample count
+        to share random draws. Requires inverse CDF support for all heads.
     nonnegative_pred_samples
         Whether to clamp sampled (non-intervened) outputs to be non-negative.
         Can be a single ``bool`` or a list of ``K`` booleans.
@@ -253,6 +257,7 @@ class CausalDAGModel(nn.Module):
         nonnegative_pred_samples: Union[
             bool, List[bool], Dict[NodeRef, bool]
         ] = False,
+        use_inverse_cdf: bool = False,
     ) -> None:
         super().__init__()
         if context_length < 1:
@@ -272,6 +277,7 @@ class CausalDAGModel(nn.Module):
         self.num_feat_static_real = num_feat_static_real
         self.num_feat_static_cat = num_feat_static_cat
         self.num_parallel_samples = num_parallel_samples
+        self.use_inverse_cdf = use_inverse_cdf
 
         # Per-node distribution outputs
         if distr_outputs is None:
@@ -658,6 +664,15 @@ class CausalDAGModel(nn.Module):
     ) -> torch.Tensor:
         if num_parallel_samples is None:
             num_parallel_samples = self.num_parallel_samples
+
+        # Draw once before any parameter-dependent sampling. Rejection
+        # samplers otherwise consume different numbers of draws across worlds.
+        if self.use_inverse_cdf and abducted_noise is None:
+            abducted_noise = past_target.new_empty(
+                past_target.shape[0] * num_parallel_samples,
+                self.prediction_length,
+                self.num_nodes,
+            ).uniform_()
 
         # Prefill context + first future step (k = 0)
         (
