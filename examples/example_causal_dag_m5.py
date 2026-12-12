@@ -87,6 +87,7 @@ def load_m5_causal_panel(
     m5_dir: Path | None = None,
     max_series: int = 60,
     tail_days: int = 730,
+    holdout_days: int = 56,
 ) -> tuple[pd.DataFrame, dict]:
     """
     Build a long-format daily panel for high-volume, price-varying ``FOODS_3``
@@ -120,9 +121,15 @@ def load_m5_causal_panel(
     store_traffic_df = non_food.groupby("store_id")[use_d_cols].sum() / 100.0
 
     foods = sales[sales["dept_id"] == "FOODS_3"].copy()
-    foods["mean_sales"] = foods[use_d_cols[-365:]].mean(axis=1)
+    # Rank items using training history only, excluding validation and test.
+    if not 0 < holdout_days < len(use_d_cols):
+        raise ValueError("holdout_days must leave a nonempty training window")
+    train_cols = use_d_cols[:-holdout_days]
+    foods["mean_sales"] = foods[train_cols[-365:]].mean(axis=1)
+    train_weeks = cal.iloc[:-holdout_days]["wm_yr_wk"]
+    train_prices = prices[prices["wm_yr_wk"].isin(train_weeks)]
     p_stats = (
-        prices.groupby(["store_id", "item_id"])["sell_price"]
+        train_prices.groupby(["store_id", "item_id"])["sell_price"]
         .agg(["nunique", "min", "mean", "std", "count"])
         .reset_index()
     )
@@ -368,6 +375,7 @@ def main() -> None:
     panel, benchmarks = load_m5_causal_panel(
         m5_dir=args.m5_dir,
         max_series=args.max_series,
+        holdout_days=2 * prediction_length,
     )
 
     ds = PandasDataset.from_long_dataframe(
@@ -568,7 +576,7 @@ def main() -> None:
                 )
             )
         )
-        traffic_leakage = float(
+        traffic_difference = float(
             np.mean(
                 [
                     np.abs(fh.mean[:, 1] - fl.mean[:, 1]).mean()
@@ -651,8 +659,8 @@ def main() -> None:
         f"({high_traffic_daily.mean():.2f} vs {low_traffic_daily.mean():.2f} units/day)"
     )
     print(
-        f"  Reverse leakage do(sales=50 vs 0) on store_traffic (must be ~0): "
-        f"{traffic_leakage:.4f}"
+        f"  Mean absolute difference in sampled traffic under do(sales=50 vs 0): "
+        f"{traffic_difference:.4f}"
     )
     print(f"\n--- Level-3 Discrete Counterfactual ({cf_item_id}) ---")
     print(
@@ -665,11 +673,12 @@ def main() -> None:
             f"Level-2 do(SNAP=0): {cf_l2_nosnap[snap_mask].mean():.2f}, "
             f"Level-3 CF(SNAP=0): {cf_l3_nosnap[snap_mask].mean():.2f}"
         )
+    # Earlier SNAP changes can still affect later sales through lagged inputs.
     non_snap_mask = ~snap_mask
     if non_snap_mask.any():
         print(
             f"  Mean sales on Non-SNAP days -> Observed: {cf_obs_vals[non_snap_mask].mean():.2f}, "
-            f"Level-3 CF(SNAP=0): {cf_l3_nosnap[non_snap_mask].mean():.2f} (preserved!)"
+            f"Level-3 CF(SNAP=0): {cf_l3_nosnap[non_snap_mask].mean():.2f}"
         )
 
     if args.output_plot is not None:

@@ -199,13 +199,21 @@ Real-world time series benchmarks highlight four key specification practices whe
 
 ## Examples & Real-World Benchmarks
 
+The table reports one training run. Real-world interventions depend on the
+assumed DAG and fitted mechanisms. Only the simulated retail example has
+known causal effects for comparison. A nonzero difference between sample
+means can reflect Monte Carlo noise. Even with matched seeds, sampling from
+different conditional distributions can consume different numbers of random
+draws. The structural test in `test_strict_lag_adjacency_structural_zero_effect`
+checks the graph restriction separately.
+
 | Dataset | Domain & DAG | Per-Node Heads | Key Result |
 | --- | --- | --- | --- |
-| **Synthetic Retail** ([script](../../../../../examples/example_causal_dag_simpsons_paradox.py)) | `demand -> price -> sales`, `demand -> sales` | `Normal`, `Gamma`, `StudentT` | Recovers true negative price ATE while conditional `DeepAR` flips sign (**Simpson's Paradox**) |
-| **Dominick's Orange Juice** ([script](../../../../../examples/example_causal_dag_dominicks_oj.py)) | 249 store-brand weekly series: `feat -> price -> logmove`, `feat -> logmove` | `Bernoulli`, `Gamma`, `StudentT` | Eliminates ad-flyer confounding bias on price elasticity + joint `do(feat, price)` policy decomposition |
-| **ERCOT Houston Grid** ([script](../../../../../examples/example_causal_dag_ercot.py)) | 4 years (2015–2018) real power market: `temp_max -> load_peak_gw -> price_mean` (pure mediation + strict `lag_edges`) | `Normal`, `Gamma`, `StudentT` | Overall `wQL = 0.0429`; `do(Temp=100°F vs 70°F)` adds `+1.82 GW` load & `+$2.02/MWh` price (matching direct `+$1.06/MWh per GW` load slope); Level-3 `-20%` load-shaving cuts `2018-08-05` spike `$44.97 -> $38.04/MWh` (`0.0005` consistency error) |
-| **M5 Walmart Grocery** ([script](../../../../../examples/example_causal_dag_m5.py)) | 60 `FOODS_3` items (CA/TX/WI): `snap -> store_traffic -> sales`, `snap -> sales`, `sell_price -> sales` | `Bernoulli`, `Gamma`, `Gamma`, `NegativeBinomial` | Overall `wQL = 0.1575` (`sales MAE = 7.71`); `do(SNAP=1 vs 0) = +9.6%` (empirical `+7.4%`), `do(Traffic 1.4x vs 0.7x) = +98.8%`; exact discrete `NegativeBinomial` Level-3 consistency (`0.0000` error) |
-| **GluonTS `ett_small_1h`** ([script](../../../../../examples/example_causal_dag_ett.py)) | 7-node physical DAG (`ETTh1` & `ETTh2`): `{HUFL..LULL} -> OT` (strict `lag_edges`) | `StudentT` | Overall `wQL = 0.0799` (`OT wQL = 0.0715`, `MAE = 2.55°C`); `do(Loads 1.5× vs 0.5×)` heats oil `+5.22°C` mean (`+6.66°C` at h=24); `do(OT)` has near-zero leakage on loads; Level-3 50% load shedding cools `2018-06-24` peak `50.62°C -> 46.50°C` (`0.0001` consistency error) |
+| **Synthetic Retail** ([script](../../../../../examples/example_causal_dag_simpsons_paradox.py)) | `demand -> price -> sales`, `demand -> sales` | `Normal`, `Gamma`, `StudentT` | Correct sign at 6/6 horizons vs 0/6 for DeepAR. The estimated effect at hour six is −7.43 sales units versus the true −21.41. |
+| **Dominick's Orange Juice** ([script](../../../../../examples/example_causal_dag_dominicks_oj.py)) | 249 store-brand weekly series: `feat -> price -> logmove`, `feat -> logmove` | `Bernoulli`, `Gamma`, `StudentT` | Compares price slopes with and without adjustment for advertising and simulates joint `do(feat, price)` policies. |
+| **ERCOT Houston Grid** ([script](../../../../../examples/example_causal_dag_ercot.py)) | 4 years (2015–2018) real power market: `temp_max -> load_peak_gw -> price_mean` (pure mediation + strict `lag_edges`) | `Normal`, `Gamma`, `StudentT` | Overall wQL 0.0415. The 100°F scenario had 2.12 GW higher peak load than the 70°F scenario. A simulated 20% load reduction lowered the peak price from $44.97 to $40.09/MWh in the August 5 window. |
+| **M5 Walmart Grocery** ([script](../../../../../examples/example_causal_dag_m5.py)) | 60 `FOODS_3` items (CA/TX/WI): `snap -> store_traffic -> sales`, `snap -> sales`, `sell_price -> sales` | `Bernoulli`, `Gamma`, `Gamma`, `NegativeBinomial` | Overall wQL 0.1657, sales MAE 8.40 units. Simulated SNAP lift was 6.1% versus a 5.9% observed difference. The no-intervention replay reproduced the observed counts. |
+| **GluonTS `ett_small_1h`** ([script](../../../../../examples/example_causal_dag_ett.py)) | 7-node physical DAG (`ETTh1` & `ETTh2`): `{HUFL..LULL} -> OT` (strict `lag_edges`) | `StudentT` | Overall wQL 0.0903, oil temperature MAE 2.89°C. The simulated 50% load reduction lowered the June 24 peak from 50.62°C to 44.98°C. |
 
 1. **Synthetic Simpson's Paradox (Sign Reversal)** — [examples/example_causal_dag_simpsons_paradox.py](../../../../../examples/example_causal_dag_simpsons_paradox.py):
 
@@ -228,5 +236,16 @@ Real-world time series benchmarks highlight four key specification practices whe
 ![GluonTS ett_small_1h: Physical Load to Oil Temperature Causal DAG](../../../../../examples/ett_causal_dag.png)
 
 6. **Level-2 `do()` vs Level-3 Pearl Counterfactuals (Abduction → Action → Prediction)**:
+
+The synthetic example holds demand and sales shocks fixed to calculate the
+true sales trajectory at a price of $20. The intervention uses only history,
+while the counterfactual also uses the observed future to infer those shocks.
+Regenerate both synthetic figures from the repository root with
+
+```sh
+PYTHONPATH=src python examples/example_causal_dag_simpsons_paradox.py \
+    --output-plot examples/simpsons_paradox_causal_dag.png \
+    --counterfactual-plot examples/pearl_counterfactual_causal_dag.png
+```
 
 ![Level-2 Interventional do() vs Level-3 Pearl Counterfactuals](../../../../../examples/pearl_counterfactual_causal_dag.png)

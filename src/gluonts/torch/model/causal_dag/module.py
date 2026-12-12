@@ -942,6 +942,29 @@ class CausalDAGModel(nn.Module):
 
         abducted_noise = torch.stack(u_nodes, dim=-1)
 
+        # Replay unaffected observations exactly. Tail probabilities can
+        # saturate, so even an unchanged distribution may lose the factual
+        # value in a CDF/quantile round trip. Attention can use any earlier
+        # step of a lag parent. Missing values also start a new trajectory.
+        if future_interventions is None:
+            future_interventions = torch.full_like(future_target, float("nan"))
+        affected = (obs <= 0) | (
+            ~torch.isnan(future_interventions)
+            & (future_interventions != future_target)
+        )
+        history = torch.zeros_like(affected[:, 0])
+        for k in range(self.prediction_length):
+            current = affected[:, k]
+            for j in self.dag.topological_order:
+                for parent in self.dag.lag_parents(j):
+                    current[:, j] |= history[:, parent]
+                for parent in self.dag.parents(j):
+                    current[:, j] |= current[:, parent]
+            history |= current
+        future_interventions = torch.where(
+            affected, future_interventions, future_target
+        )
+
         # Steps 2 & 3: Action + Prediction holding abducted noise fixed
         return self._rollout(
             feat_static_cat=feat_static_cat,

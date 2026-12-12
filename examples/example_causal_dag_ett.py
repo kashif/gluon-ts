@@ -112,7 +112,7 @@ def plot_ett_results(
     high_load_ot_samples: np.ndarray,
     obs_ot_median: np.ndarray,
     low_load_ot_samples: np.ndarray,
-    load_leakage_by_channel: dict,
+    forecast_differences: dict,
     peak_date: str,
     peak_obs_ot: pd.Series,
     peak_l2_fcst: SampleForecast,
@@ -174,8 +174,8 @@ def plot_ett_results(
 
     # Panel 2: Physical Invariance Check (do(OT=45°C) vs do(OT=5°C))
     ax = axes[1]
-    channels = list(load_leakage_by_channel.keys())
-    deltas = [load_leakage_by_channel[ch] for ch in channels]
+    channels = list(forecast_differences.keys())
+    deltas = [forecast_differences[ch] for ch in channels]
     colors = ["#1f77b4" if ch != "OT" else "#d62728" for ch in channels]
     ax.bar(range(len(channels)), deltas, color=colors, alpha=0.88)
     ax.set_ylim(0.0, max(deltas) * 1.15)
@@ -419,7 +419,7 @@ def main() -> None:
                 )
             )
         )
-        load_leakage_by_channel = {
+        forecast_differences = {
             ch: float(
                 np.mean(
                     [
@@ -500,13 +500,13 @@ def main() -> None:
     )
     print(
         f"  Mean 24h Oil Temp: {high_load_ot.mean():.2f}°C vs {low_load_ot.mean():.2f}°C "
-        f"(ATE = {high_load_ot.mean() - low_load_ot.mean():+.2f}°C)"
+        f"(median difference = {high_load_ot.mean() - low_load_ot.mean():+.2f}°C)"
     )
     print(
-        f"  Final-hour (h=24) ATE: {high_load_ot[-1] - low_load_ot[-1]:+.2f}°C"
+        f"  Final-hour (h=24) median difference: {high_load_ot[-1] - low_load_ot[-1]:+.2f}°C"
     )
-    print("\n--- Reverse Causal Leakage under do(OT=45°C) vs do(OT=5°C) ---")
-    for ch, delta in load_leakage_by_channel.items():
+    print("\n--- Sample mean differences under do(OT=45°C) vs do(OT=5°C) ---")
+    for ch, delta in forecast_differences.items():
         print(f"  {ch:5s}: mean |Δ| = {delta:.4f}")
     print(f"\n--- Level-3 Pearl Counterfactual on Peak Day ({peak_date}) ---")
     print(f"  Counterfactual consistency max |err|: {consistency_err:.4f}")
@@ -525,7 +525,7 @@ def main() -> None:
             high_load_ot_samples=high_load_ot_samples,
             obs_ot_median=obs_ot_median,
             low_load_ot_samples=low_load_ot_samples,
-            load_leakage_by_channel=load_leakage_by_channel,
+            forecast_differences=forecast_differences,
             peak_date=peak_date,
             peak_obs_ot=peak_obs_ot,
             peak_l2_fcst=peak_l2,

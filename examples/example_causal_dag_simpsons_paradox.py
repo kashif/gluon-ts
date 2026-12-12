@@ -24,12 +24,12 @@ Data Generating Process (Dynamic Confounding):
 * Historically, surge pricing sets higher prices C_t when demand Z_t is high.
 * Holding demand fixed, raising price REDUCES sales (true effect: -1.5 per $).
 * Because future Z_t is unobserved, a standard conditional DeepAR model trained
-  with price as `feat_dynamic_real` conflates high price with high demand and
-  predicts the WRONG SIGN (raising price increases sales — Simpson's Paradox).
+  with price as `feat_dynamic_real` can conflate high price with high demand and
+  predict the wrong sign (raising price increases sales — Simpson's Paradox).
 * `CausalDAGEstimator` models the full 3-node temporal causal DAG with
   per-node distribution heads (`NormalOutput`, `GammaOutput`, `StudentTOutput`)
   and applies Pearl's `do(price = c)` via Monte Carlo backdoor adjustment,
-  recovering the true negative price elasticity.
+  allowing comparison with the known causal effect.
 """
 
 import argparse
@@ -53,6 +53,7 @@ from gluonts.torch.distributions import (
 )
 from gluonts.torch.model.causal_dag import (
     CausalDAG,
+    counterfactual,
     do,
 )
 
@@ -329,14 +330,14 @@ def plot_simpsons_paradox(
     ax.fill_between(
         steps,
         0.0,
-        np.maximum(deepar_ate, 0.0),
+        deepar_ate,
         color="#d62728",
         alpha=0.10,
     )
     ax.fill_between(
         steps,
         0.0,
-        np.minimum(causal_ate, 0.0),
+        causal_ate,
         color="#1f77b4",
         alpha=0.10,
     )
@@ -363,6 +364,56 @@ def plot_simpsons_paradox(
     plt.close(fig)
 
 
+def plot_counterfactuals(pairs, forecasts, replay, price, output_path):
+    """Compare forecasts with the same realized demand and sales shocks."""
+    import matplotlib.pyplot as plt
+
+    factual = np.stack([label["target"] for _, label in pairs])
+    sales = factual[:, 2]
+    truth = sales.copy()
+    # Subtract the factual equation from the intervened equation.
+    delta = np.zeros(len(pairs))
+    for k in range(sales.shape[1]):
+        delta = 0.3 * delta - 1.5 * (price - factual[:, 1, k])
+        truth[:, k] += delta
+
+    steps = np.arange(1, sales.shape[1] + 1)
+    fig, (scatter, path, error) = plt.subplots(
+        1, 3, figsize=(15, 4.6), layout="constrained"
+    )
+    fig.suptitle(
+        f"Sales at a fixed price of ${price:.0f} across {len(pairs)} simulated stores",
+        fontsize=15,
+    )
+    scatter.axline((0, 0), slope=1, color="0.5", linestyle="--")
+    path.plot(steps, sales[0], ":", color="0.4", label="Observed")
+    path.plot(steps, truth[0], "k.-", label="True counterfactual")
+    for predictions, label, color in [
+        (forecasts, "Intervention", "#d55e00"),
+        (replay, "Counterfactual", "#0072b2"),
+    ]:
+        estimate = np.stack([f.mean[:, 2] for f in predictions])
+        scatter.scatter(truth, estimate, s=16, alpha=0.6, color=color)
+        path.plot(steps, estimate[0], "o-", color=color, label=label)
+        mae = np.abs(estimate - truth).mean(axis=0)
+        error.plot(steps, mae, "o-", color=color, label=label)
+    scatter.set(
+        title="All stores and hours",
+        xlabel="True counterfactual sales",
+        ylabel="Predicted sales",
+    )
+    path.set(title="First store", xlabel="Hour", ylabel="Sales")
+    error.set(title="Error across stores", xlabel="Hour", ylabel="Mean absolute error")
+    error.set_ylim(bottom=0)
+    for ax in (path, error):
+        ax.legend(fontsize=8)
+    for ax in (scatter, path, error):
+        ax.grid(alpha=0.2)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=150)
+    plt.close(fig)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Simpson's Paradox demo: DeepAR vs CausalDAGEstimator."
@@ -372,6 +423,11 @@ def main() -> None:
         type=Path,
         default=None,
         help="Optional path to save a 3-panel matplotlib comparison plot (PNG).",
+    )
+    parser.add_argument(
+        "--counterfactual-plot",
+        type=Path,
+        help="Compare intervention and counterfactual forecasts with known outcomes.",
     )
     args = parser.parse_args()
 
@@ -392,8 +448,10 @@ def main() -> None:
 
     # Use GluonTS's split() API for train/test splits
     mv_train, mv_test_template = split(mv_data, offset=-prediction_length)
-    mv_test_pairs = mv_test_template.generate_instances(
-        prediction_length=prediction_length
+    mv_test_pairs = list(
+        mv_test_template.generate_instances(
+            prediction_length=prediction_length
+        )
     )
     mv_test_inputs = [inp for inp, _ in mv_test_pairs]
 
@@ -541,6 +599,21 @@ def main() -> None:
             axis=0,
         )
 
+        if args.counterfactual_plot:
+            replay = list(
+                causal_predictor.predict(
+                    counterfactual(
+                        mv_test_pairs,
+                        {"price": price_high},
+                        prediction_length=prediction_length,
+                        dag=dag,
+                    )
+                )
+            )
+            plot_counterfactuals(
+                mv_test_pairs, causal_high, replay, price_high, args.counterfactual_plot
+            )
+
     print(
         "\n=== Simpson's Paradox: E[Sales | do(Price=20)] - E[Sales | do(Price=10)] ==="
     )
@@ -548,16 +621,23 @@ def main() -> None:
         f"Horizon steps:                    {list(range(1, prediction_length + 1))}"
     )
     print(
-        f"True Causal ATE:                  {np.round(true_ate, 2).tolist()}"
+        f"True Causal ATE:                  {np.round(true_ate.astype(float), 2).tolist()}"
     )
     print(
-        f"Conditional DeepAR (naive):       {np.round(deepar_ate, 2).tolist()}  (WRONG SIGN!)"
+        f"Conditional DeepAR (naive):       {np.round(deepar_ate.astype(float), 2).tolist()}"
     )
     print(
-        f"CausalDAGEstimator (do-calculus): {np.round(causal_ate, 2).tolist()}  (TRUE NEGATIVE EFFECT!)"
+        f"CausalDAGEstimator (do-calculus): {np.round(causal_ate.astype(float), 2).tolist()}"
     )
+    for name, estimate in [("DeepAR", deepar_ate), ("CausalDAG", causal_ate)]:
+        matches = np.count_nonzero(np.sign(estimate) == np.sign(true_ate))
+        mae = np.mean(np.abs(estimate - true_ate))
+        print(
+            f"{name} matches the causal sign at {matches}/{len(true_ate)} "
+            f"steps, mean absolute error = {mae:.2f} sales units"
+        )
     print(
-        f"Observational Multivariate CRPS:  {agg_metrics['mean_wQuantileLoss']:.4f}"
+        f"Observational mean weighted quantile loss:  {agg_metrics['mean_wQuantileLoss']:.4f}"
     )
 
     if args.output_plot is not None:

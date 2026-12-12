@@ -964,6 +964,10 @@ def test_counterfactual_consistency_axiom_all_distributions():
     with torch.no_grad():
         factual = model(**batch, num_parallel_samples=1)[:, 0, :, :]
 
+        # Include tails beyond the precision of the CDF round trip.
+        factual[0, -1, 0] = 1e4
+        factual[1, -1, -1] = 10000
+
         # Level-3 counterfactual with NO intervention must recover factual!
         cf = model.counterfactual(
             **batch,

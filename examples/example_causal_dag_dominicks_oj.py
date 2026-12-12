@@ -39,7 +39,7 @@ Confounding Mechanism:
       per-node distribution heads (`BernoulliOutput`, `GammaOutput`,
       `StudentTOutput`) and uses Pearl's `do()` operator to isolate:
         1. Unconfounded price elasticity `do(price = p)`
-        2. Counterfactual policy decomposition (`do(feat, price)`).
+        2. Interventional policy comparison (`do(feat, price)`).
 """
 
 import argparse
@@ -294,7 +294,7 @@ def plot_dominicks_oj_results(
     ax.grid(axis="y", alpha=0.25)
 
     # ------------------------------------------------------------------
-    # Panel 3: Counterfactual Policy Decomposition via Joint do()
+    # Panel 3: Interventional Policy Comparison via Joint do()
     # ------------------------------------------------------------------
     ax = axes[2]
     policy_names = list(policy_sales.keys())
@@ -620,7 +620,7 @@ def main() -> None:
         "\n=== Dominick's Orange Juice (249 store-brand series, 121 weeks) ==="
     )
     print(
-        f"Observational Multivariate CRPS: {agg_metrics['mean_wQuantileLoss']:.4f}\n"
+        f"Observational mean weighted quantile loss: {agg_metrics['mean_wQuantileLoss']:.4f}\n"
     )
     print(
         f"{'Brand':12s} | {'Unadj OLS':>10s} | {'DeepAR':>10s} | "
@@ -636,10 +636,10 @@ def main() -> None:
         )
 
     print(
-        "\n=== Minute Maid Counterfactual Policy Decomposition (logmove) ==="
+        "\n=== Minute Maid Interventional Policy Comparison (logmove) ==="
     )
     for name, val in policy_sales.items():
-        print(f"  {name:42s}: {val:.3f}  (~{np.exp(val):,.0f} units/wk)")
+        print(f"  {name:42s}: {val:.3f}  (geometric mean {np.exp(val):,.0f} units/wk)")
 
     if args.output_plot is not None:
         plot_dominicks_oj_results(

@@ -489,7 +489,7 @@ def main() -> None:
                 ]
             )
         )
-        temp_leakage = float(
+        temp_difference = float(
             np.mean(
                 [
                     np.abs(fh.mean[:, 0] - fl.mean[:, 0]).mean()
@@ -573,15 +573,15 @@ def main() -> None:
     )
     print(
         f"  Mean Peak Load: {heatwave_load.mean():.2f} GW vs {mild_load.mean():.2f} GW "
-        f"(ATE = {heatwave_load.mean() - mild_load.mean():+.2f} GW)"
+        f"(difference = {heatwave_load.mean() - mild_load.mean():+.2f} GW)"
     )
     print(
         f"  Day-14 Load:    {heatwave_load[-1]:.2f} GW vs {mild_load[-1]:.2f} GW "
-        f"(ATE = {heatwave_load[-1] - mild_load[-1]:+.2f} GW)"
+        f"(difference = {heatwave_load[-1] - mild_load[-1]:+.2f} GW)"
     )
     print(
         f"  Med Price:      ${heatwave_price.mean():.2f} vs ${mild_price.mean():.2f}/MWh "
-        f"(ATE = {heatwave_price.mean() - mild_price.mean():+.2f} $/MWh)"
+        f"(difference = {heatwave_price.mean() - mild_price.mean():+.2f} $/MWh)"
     )
     print(
         "\n--- Level-2 Direct Load Intervention: do(Load=18.5GW) vs do(Load=11.5GW) ---"
@@ -591,7 +591,7 @@ def main() -> None:
         f"(Slope = {(price_hi_load - price_lo_load) / 7.0:+.2f} $/MWh per GW)"
     )
     print(
-        f"  Reverse causal leakage on temp_max (must be ~0): {temp_leakage:.4f}°F"
+        f"  Mean absolute difference in sampled temp_max forecasts: {temp_difference:.4f}°F"
     )
     print(
         f"\n--- Level-3 Pearl Counterfactual on Spike Window ({spike_start_str}) ---"
