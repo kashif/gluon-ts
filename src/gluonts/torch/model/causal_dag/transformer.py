@@ -213,7 +213,6 @@ class _CausalSelfAttention(nn.Module):
         if seq_len == 1:
             k = k[:, :, -self.max_seq_len :]
             v = v[:, :, -self.max_seq_len :]
-        new_cache = (k, v, pos_offset + seq_len)
         past_len = k.size(2) - seq_len
         dropout_p = self.dropout if self.training else 0.0
 
@@ -237,6 +236,15 @@ class _CausalSelfAttention(nn.Module):
                 dropout_p=dropout_p,
                 is_causal=False,
             )
+
+        # Keep full prefill cache intact for decode_cache(), but cap
+        # incremental caches to the sliding attention window.
+        if kv_cache is not None and k.size(2) > self.max_seq_len:
+            cached_k = k[:, :, -self.max_seq_len :].contiguous()
+            cached_v = v[:, :, -self.max_seq_len :].contiguous()
+        else:
+            cached_k, cached_v = k, v
+        new_cache = (cached_k, cached_v, pos_offset + seq_len)
 
         attn_out = attn_out.transpose(1, 2).reshape(bsz, seq_len, self.d_model)
         return self.resid_dropout(self.out_proj(attn_out)), new_cache
@@ -366,6 +374,8 @@ class CausalTransformer(nn.Module):
         x: torch.Tensor,
         kv_cache: Optional[KVCache] = None,
     ) -> Tuple[torch.Tensor, KVCache]:
+        if kv_cache is not None:
+            self._require_eval_for_cache()
         h = self.input_proj(x)
         if not self.use_rope:
             offset = _offset(kv_cache[0]) if kv_cache else 0
@@ -390,6 +400,12 @@ class CausalTransformer(nn.Module):
         h = self.final_norm(h)
         return h, new_cache
 
+    def _require_eval_for_cache(self) -> None:
+        if self.training:
+            raise RuntimeError(
+                "KV caching requires evaluation mode. Call eval()."
+            )
+
     def decode_cache(
         self,
         cache: KVCache,
@@ -398,6 +414,7 @@ class CausalTransformer(nn.Module):
         groups: int,
         horizon: int,
     ) -> KVCache:
+        self._require_eval_for_cache()
         # Teacher forcing includes factual future tokens. Only the first
         # context tokens can be shared with an intervened trajectory.
         result: KVCache = []

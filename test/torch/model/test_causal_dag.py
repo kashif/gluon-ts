@@ -31,14 +31,17 @@ from gluonts.torch.distributions import (
     PoissonOutput,
     StudentTOutput,
 )
+from gluonts.torch.distributions.studentT import StudentT
 from gluonts.torch.model.causal_dag import (
     CausalDAG,
     CausalDAGEstimator,
     CausalDAGModel,
     CausalTransformer,
     StackCausalFields,
+    abduct_noise,
     counterfactual,
     do,
+    predict_from_noise,
 )
 
 
@@ -72,32 +75,58 @@ def test_causal_dag_validation_and_topology():
         )
 
 
-@pytest.mark.parametrize("use_rope", [True, False])
-def test_causal_transformer_kv_cache_and_causality(use_rope: bool):
-    torch.manual_seed(0)
-    transformer = CausalTransformer(
-        input_size=10,
+def cache_transformer(use_rope, window):
+    return CausalTransformer(
+        input_size=5,
         d_model=16,
         nhead=4,
         num_layers=2,
         dim_feedforward=32,
-        dropout=0.0,
+        dropout=0.4,
         use_rope=use_rope,
-    )
-    transformer.eval()
+        max_seq_len=window,
+    ).eval()
 
-    x = torch.randn(3, 12, 10)
+
+def reject_training_step(model, tokens, cache):
+    model.train()
+    with pytest.raises(RuntimeError, match="evaluation mode"):
+        model(tokens, kv_cache=cache)
+    model.eval()
+
+
+@pytest.mark.parametrize("use_rope", [True, False])
+@pytest.mark.parametrize("window", [4, 32])
+def test_causal_transformer_kv_cache_and_causality(
+    use_rope: bool, window: int
+):
+    torch.manual_seed(0)
+    transformer = cache_transformer(use_rope, window)
+    x = torch.randn(3, 12, 5)
     full_out, _ = transformer(x, kv_cache=None)
 
     # Prefill 7 tokens, then step 1 token at a time with KV cache
     prefix_out, kv_cache = transformer(x[:, :7, :], kv_cache=None)
+    reject_training_step(transformer, x[:, 7:9], kv_cache)
     step_outs = [prefix_out]
     for t in range(7, 12):
         out_t, kv_cache = transformer(x[:, t : t + 1, :], kv_cache=kv_cache)
         step_outs.append(out_t)
+        assert all(layer[0].size(2) <= window for layer in kv_cache)
     cached_out = torch.cat(step_outs, dim=1)
-
     assert torch.allclose(full_out, cached_out, atol=1e-5)
+
+    # Multi-token incremental chunks must also match and stay bounded by window.
+    chunk_cache = None
+    chunk_outs = []
+    for start, end in [(0, 5), (5, 8), (8, 12)]:
+        out_c, chunk_cache = transformer(
+            x[:, start:end, :], kv_cache=chunk_cache
+        )
+        chunk_outs.append(out_c)
+        if start > 0:
+            assert all(layer[0].size(2) <= window for layer in chunk_cache)
+    assert torch.allclose(full_out, torch.cat(chunk_outs, dim=1), atol=1e-5)
 
     # Strict temporal causality: perturbing future token must not affect past
     x_perturbed = x.clone()
@@ -117,7 +146,7 @@ def trainer_options(tmp_path, epochs):
     )
 
 
-def small_model(dag, **kwargs):
+def small_model(dag, *, lags_seq=None, **kwargs):
     return CausalDAGModel(
         freq="1h",
         context_length=6,
@@ -127,7 +156,7 @@ def small_model(dag, **kwargs):
         num_feat_static_real=1,
         num_feat_static_cat=1,
         cardinality=[1],
-        lags_seq=[1, 2],
+        lags_seq=lags_seq,
         d_model=16,
         nhead=4,
         num_layers=1,
@@ -135,6 +164,14 @@ def small_model(dag, **kwargs):
         dropout=0.0,
         **kwargs,
     ).eval()
+
+
+def observed_batch(model, batch_size=2, past_target=None):
+    batch = model.describe_inputs(batch_size=batch_size).zeros()
+    if past_target is not None:
+        batch["past_target"] = past_target
+    batch["past_observed_values"].fill_(1)
+    return batch
 
 
 @pytest.fixture
@@ -162,17 +199,20 @@ def mediation_model():
                 loc.weight[0, -len(slopes) :] = torch.tensor(slopes)
             scale.weight.zero_()
             scale.bias.fill_(np.log(np.expm1(1.0)))
-    inputs = model.describe_inputs(batch_size=2).zeros()
-    inputs["past_observed_values"].fill_(1)
-    return model, inputs
+    return model, observed_batch(model)
+
+
+def mediation_nll(future):
+    """Exact per-node negative log likelihood under the known equations."""
+    y, x, m = future.unbind(-1)
+    shocks = torch.stack([y - 3 * m + x, x, m - 2 * x], dim=-1)
+    return 0.5 * (shocks.square() + np.log(2 * np.pi))
 
 
 def test_joint_likelihood_and_masked_gradients(mediation_model):
     model, inputs = mediation_model
-    future = torch.linspace(-1, 2, 24).reshape(2, 4, 3)
-    y, x, m = future.unbind(-1)
-    shocks = torch.stack([y - 3 * m + x, x, m - 2 * x], dim=-1)
-    nll = 0.5 * (shocks.square() + np.log(2 * np.pi))
+    future = torch.linspace(-1, 2, 24).reshape(2, 4, 3).requires_grad_()
+    nll = mediation_nll(future)
     torch.testing.assert_close(
         model.log_prob(**inputs, future_target=future), -nll.sum((1, 2))
     )
@@ -180,7 +220,6 @@ def test_joint_likelihood_and_masked_gradients(mediation_model):
     observed = torch.ones_like(future)
     observed[0, 1:, 0] = 0
     observed[1, :, 0] = 0
-    future.requires_grad_()
     loss = model.loss(
         **inputs,
         future_target=future,
@@ -189,11 +228,10 @@ def test_joint_likelihood_and_masked_gradients(mediation_model):
     )
     expected = (nll * observed).sum(1) / observed.sum(1).clamp_min(1)
     torch.testing.assert_close(loss, expected.sum(1))
-    loss.sum().backward()
-    # Masked outcomes cannot influence training, even for a fully missing node.
-    torch.testing.assert_close(
-        future.grad[..., 0], shocks[..., 0] * observed[..., 0]
-    )
+    # Include the gradients through X and M as parents of observed children.
+    (expected_grad,) = torch.autograd.grad(expected.sum(), future)
+    (actual_grad,) = torch.autograd.grad(loss.sum(), future)
+    torch.testing.assert_close(actual_grad, expected_grad)
 
 
 def test_strict_lag_adjacency_structural_zero_effect():
@@ -210,11 +248,8 @@ def test_strict_lag_adjacency_structural_zero_effect():
         num_parallel_samples=5,
     )
 
-    batch = model.describe_inputs(batch_size=2).zeros()
-    batch["past_target"] = torch.randn_like(batch["past_target"]) + 2.0
-    batch["past_observed_values"] = torch.ones_like(
-        batch["past_observed_values"]
-    )
+    batch = observed_batch(model)
+    batch["past_target"].normal_().add_(2.0)
 
     # Baseline rollout
     torch.manual_seed(123)
@@ -256,17 +291,20 @@ def test_heterogeneous_distributions_per_node_scaling_and_missing_values():
         num_parallel_samples=8,
     )
 
-    batch = model.describe_inputs(batch_size=2).zeros()
-    batch["past_target"] = torch.stack(
-        [
-            torch.randn(2, model._past_length)
-            * 5.0,  # Normal (can be negative)
-            torch.rand(2, model._past_length) * 10.0 + 1.0,  # Gamma (> 0)
-            torch.randint(0, 10, (2, model._past_length)).float(),  # Poisson
-        ],
-        dim=-1,
+    batch = observed_batch(
+        model,
+        past_target=torch.stack(
+            [
+                torch.randn(2, model._past_length)
+                * 5.0,  # Normal (can be negative)
+                torch.rand(2, model._past_length) * 10.0 + 1.0,  # Gamma (> 0)
+                torch.randint(
+                    0, 10, (2, model._past_length)
+                ).float(),  # Poisson
+            ],
+            dim=-1,
+        ),
     )
-    batch["past_observed_values"] = torch.ones_like(batch["past_target"])
     batch["past_observed_values"][0, 2, 1] = 0.0  # missing value in Gamma node
 
     future_target = torch.stack(
@@ -537,16 +575,17 @@ def test_sales_weight_scales_shared_gradient_with_binary_parent():
         num_parallel_samples=12,
     )
 
-    batch = model.describe_inputs(batch_size=2).zeros()
-    batch["past_target"] = torch.stack(
-        [
-            torch.randn(2, model._past_length),
-            torch.randint(0, 2, (2, model._past_length)).float(),
-            torch.randint(1, 20, (2, model._past_length)).float(),
-        ],
-        dim=-1,
+    batch = observed_batch(
+        model,
+        past_target=torch.stack(
+            [
+                torch.randn(2, model._past_length),
+                torch.randint(0, 2, (2, model._past_length)).float(),
+                torch.randint(1, 20, (2, model._past_length)).float(),
+            ],
+            dim=-1,
+        ),
     )
-    batch["past_observed_values"] = torch.ones_like(batch["past_target"])
     future_target = torch.stack(
         [
             torch.randn(2, 4),
@@ -796,22 +835,23 @@ def test_counterfactual_consistency_axiom_all_distributions():
         num_parallel_samples=4,
     )
 
-    batch = model.describe_inputs(batch_size=2).zeros()
     P = model._past_length
-    batch["past_target"] = torch.stack(
-        [
-            torch.randn(2, P) * 2.0,  # Normal
-            torch.randn(2, P) + 5.0,  # StudentT
-            torch.randn(2, P) + 3.0,  # Laplace
-            torch.rand(2, P) * 4.0 + 1.0,  # Gamma (> 0)
-            torch.rand(2, P) * 0.6 + 0.2,  # Beta in (0, 1)
-            torch.randint(0, 2, (2, P)).float(),  # Bernoulli
-            torch.randint(1, 8, (2, P)).float(),  # Poisson
-            torch.randint(1, 8, (2, P)).float(),  # NegativeBinomial
-        ],
-        dim=-1,
+    batch = observed_batch(
+        model,
+        past_target=torch.stack(
+            [
+                torch.randn(2, P) * 2.0,  # Normal
+                torch.randn(2, P) + 5.0,  # StudentT
+                torch.randn(2, P) + 3.0,  # Laplace
+                torch.rand(2, P) * 4.0 + 1.0,  # Gamma (> 0)
+                torch.rand(2, P) * 0.6 + 0.2,  # Beta in (0, 1)
+                torch.randint(0, 2, (2, P)).float(),  # Bernoulli
+                torch.randint(1, 8, (2, P)).float(),  # Poisson
+                torch.randint(1, 8, (2, P)).float(),  # NegativeBinomial
+            ],
+            dim=-1,
+        ),
     )
-    batch["past_observed_values"] = torch.ones_like(batch["past_target"])
 
     with torch.no_grad():
         # The first edge has zero effect. Changing the root at the last
@@ -1027,13 +1067,46 @@ def test_counterfactual_preserves_individual_mediated_shocks(mediation_model):
     torch.testing.assert_close(actual, expected[:, None].expand_as(actual))
 
 
+@torch.no_grad()
+def test_counterfactual_intervention_screens_off_descendants():
+    """
+    In a chain 0 -> 1 -> 2 with lag edges 0 -> 1 and 1 -> 2, intervening on 0
+    while clamping 1 to its factual trajectory severs incoming edges into 1
+    and must preserve exact factual replay on 2 until the clamp is lifted.
+    """
+    torch.manual_seed(11)
+    dag = CausalDAG.from_edges(
+        num_nodes=3,
+        edges=[(0, 1), (1, 2)],
+        lag_edges=[(0, 1), (1, 2)],
+    )
+    model = small_model(
+        dag, scaling=None, distr_outputs=NormalOutput(), num_parallel_samples=3
+    )
+    batch = observed_batch(model)
+    factual = torch.zeros(2, 4, 3)
+    factual[..., 1] = 5.0
+    # Extreme tail value exposes any spurious CDF/icdf round-trip on node 2.
+    factual[..., 2] = 1e4
+
+    action = torch.full_like(factual, float("nan"))
+    action[:, 0, 0] = 10.0
+    action[..., 1] = factual[..., 1]
+    # Release only the second series at t=2. Re-clamping at t=3 blocks
+    # the current path but cannot undo the lagged effect of the release.
+    action[1, 2, 1] = float("nan")
+    paths = model.counterfactual(
+        **batch, future_target=factual, future_interventions=action
+    )
+    assert torch.isfinite(paths).all()
+    replayed = paths[..., 2] == factual[:, None, :, 2]
+    expected = torch.tensor([[True] * 4, [True, True, False, False]])
+    torch.testing.assert_close(replayed, expected[:, None].expand_as(replayed))
+    assert (paths[1, :, 3, 1] == factual[1, 3, 1]).all()
+
+
 def test_discrete_abduction_under_changed_probability():
     """Given X=0 at p=.5, raising p to .75 switches half the units."""
-    from gluonts.torch.model.causal_dag.counterfactual import (
-        abduct_noise,
-        predict_from_noise,
-    )
-
     torch.manual_seed(13)
     observed = torch.zeros(1, 1)
     factual = torch.distributions.Bernoulli(probs=observed + 0.5)
@@ -1051,15 +1124,8 @@ def test_discrete_abduction_under_changed_probability():
 def test_shared_cache_matches_independent_future_paths(use_rope, window):
     """Branch a factual pass into distinct futures without leaking its suffix."""
     torch.manual_seed(38)
-    model = CausalTransformer(
-        input_size=5,
-        d_model=16,
-        nhead=4,
-        num_layers=2,
-        use_rope=use_rope,
-        max_seq_len=window,
-    ).eval()
-    batch, streams, samples, context, steps = 2, 3, 4, 7, 5
+    model = cache_transformer(use_rope, window)
+    batch, streams, samples, context, steps = 2, 3, 4, 7, 10
     factual = torch.randn(batch * streams, context + steps, 5)
     _, full_cache = model(factual)
     cache = model.decode_cache(
@@ -1074,22 +1140,51 @@ def test_shared_cache_matches_independent_future_paths(use_rope, window):
     future = torch.randn(batch * samples * streams, steps, 5)
     expected, _ = model(torch.cat([prefix, future], dim=1))
     for t in range(steps):
+        if t == 2:
+            # Reject an unrelated token without corrupting the live cache.
+            reject_training_step(model, -future[:, t : t + 1], cache)
         actual, cache = model(future[:, t : t + 1], kv_cache=cache)
         torch.testing.assert_close(actual[:, 0], expected[:, context + t])
 
 
 @torch.no_grad()
-def test_shared_lag_streams_preserve_exclusions_and_reuse_factual_pass():
+def test_seasonal_history_enters_only_at_the_matching_forecast_step():
+    torch.manual_seed(44)
+    model = small_model(
+        CausalDAG.from_edges(num_nodes=1),
+        scaling=None,
+        distr_outputs=NormalOutput(),
+        lags_seq=[12],
+        use_inverse_cdf=True,
+    )
+    inputs = observed_batch(model, batch_size=1)
+    # The changed value is outside the six-step attention window.
+    # At the third forecast step it is exactly twelve steps old.
+    torch.manual_seed(8)
+    baseline = model(**inputs, num_parallel_samples=4)
+    inputs["past_target"][:, -10, 0] = 10
+    torch.manual_seed(8)
+    changed = model(**inputs, num_parallel_samples=4)
+    torch.testing.assert_close(changed[:, :, :2], baseline[:, :, :2])
+    assert not torch.allclose(changed[:, :, 2], baseline[:, :, 2])
+
+
+@pytest.mark.parametrize("lags_seq", [None, [2, 12]])
+@torch.no_grad()
+def test_shared_lag_streams_preserve_exclusions_and_reuse_factual_pass(
+    lags_seq,
+):
     torch.manual_seed(128)
     dag = CausalDAG.from_edges(
         num_nodes=3,
         edges=[(0, 2)],
         lag_edges=[(0, 0), (0, 1), (2, 2)],
     )
-    model = small_model(dag, scaling=None, distr_outputs=NormalOutput())
-    inputs = model.describe_inputs(batch_size=2).zeros()
+    model = small_model(
+        dag, scaling=None, distr_outputs=NormalOutput(), lags_seq=lags_seq
+    )
+    inputs = observed_batch(model)
     inputs["past_target"].normal_()
-    inputs["past_observed_values"].fill_(1)
     factual = model(**inputs, num_parallel_samples=1)[:, 0]
     action = torch.full_like(factual, float("nan"))
     action[..., 2] = 8
@@ -1135,6 +1230,14 @@ def test_log_probability_ignores_training_weights_and_beta(mediation_model):
         for net in (weighted, reference):
             net.node_heads[1].args_proj.proj[1].bias.fill_(2)
     future = torch.linspace(-1, 1, 24).reshape(2, 4, 3)
+    targets = dict(
+        future_target=future,
+        future_observed_values=torch.ones_like(future),
+        future_only=True,
+    )
+    assert not torch.allclose(
+        weighted.loss(**inputs, **targets), reference.loss(**inputs, **targets)
+    )
     torch.testing.assert_close(
         weighted.log_prob(**inputs, future_target=future),
         reference.log_prob(**inputs, future_target=future),
@@ -1160,9 +1263,7 @@ def test_missing_parent_excludes_only_incomplete_families(mediation_model):
     observed = torch.ones_like(future)
     observed[0, 0, 2] = 0  # missing M removes M and Y, leaves X
     observed[1, 1, 1] = 0  # missing X removes all three terms
-    y, x, m = future.unbind(-1)
-    residuals = torch.stack([y - 3 * m + x, x, m - 2 * x], -1)
-    terms = 0.5 * (residuals.square() + np.log(2 * np.pi))
+    terms = mediation_nll(future)
     terms[0, 0, [0, 2]] = 0
     terms[1, 1] = 0
     for fill in [float("nan"), 1e6]:
@@ -1177,8 +1278,6 @@ def test_missing_parent_excludes_only_incomplete_families(mediation_model):
 
 
 def test_rare_count_abduction_stays_within_the_observed_atom():
-    from gluonts.torch.model.causal_dag import abduct_noise, predict_from_noise
-
     # Both probabilities are far smaller than 1e-6, in opposite tails.
     counts = torch.tensor([[0.0, 12.0]])
     rate = torch.tensor([[20.0, 1.0]])
@@ -1187,6 +1286,52 @@ def test_rare_count_abduction_stays_within_the_observed_atom():
     assert (noise.std(0) > 0).all()
     replay = predict_from_noise(dist, noise)
     torch.testing.assert_close(replay.float(), counts.expand_as(replay))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_student_t_tail_shocks_survive_intervention(dtype):
+    df = torch.tensor([[2.01, 3.0, 30.0]], dtype=dtype)
+    shocks = torch.tensor([[-1e5, -1e3, -50.0]], dtype=dtype)
+    if dtype == torch.float64:
+        shocks *= 1e4
+    noise = abduct_noise(StudentT(df), shocks, torch.ones_like(shocks))
+    # Changing the conditional location and scale preserves each unit's shock.
+    changed = StudentT(df, loc=7.0, scale=2.5)
+    torch.testing.assert_close(
+        predict_from_noise(changed, noise), 7 + 2.5 * shocks
+    )
+
+
+def test_student_t_extreme_lower_tail():
+    # For df=2 the inverse has a closed form even where scipy.stats.t.ppf
+    # can overflow. Include an ordinary quantile in the same batch.
+    u = torch.tensor([1e-300, 1e-250, 0.25], dtype=torch.float64)
+    expected = (2 * u - 1) / torch.sqrt(2 * u * (1 - u))
+    torch.testing.assert_close(predict_from_noise(StudentT(2.0), u), expected)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_quantile_boundaries_stay_finite_and_ordered(dtype):
+    u = torch.tensor([0.0, 1.0], dtype=dtype)
+    zero = torch.tensor(0.0, dtype=dtype)
+    one = torch.tensor(1.0, dtype=dtype)
+    for dist in [
+        torch.distributions.Normal(zero, one),
+        torch.distributions.Laplace(zero, one),
+        StudentT(torch.tensor(2.01, dtype=dtype), zero, one),
+    ]:
+        q = predict_from_noise(dist, u)
+        assert torch.isfinite(q).all()
+        assert q[0] < 0 < q[1]
+        torch.testing.assert_close(-q[0], q[1])
+
+    # Lower-tail StudentT observation whose CDF underflows to 0.0 must still
+    # abduct and predict a finite negative value (not +inf).
+    high_df = StudentT(torch.tensor(30.0, dtype=dtype), zero, one)
+    outlier = torch.tensor([[-1e4]], dtype=dtype)
+    noise = abduct_noise(high_df, outlier, torch.ones_like(outlier), 2)
+    pred = predict_from_noise(high_df, noise)
+    assert torch.isfinite(pred).all() and (pred < 0).all()
 
 
 def test_lead_time_aligns_validation_and_counterfactual_horizons():

@@ -23,7 +23,6 @@ from gluonts.dataset.stat import calculate_dataset_statistics
 from gluonts.itertools import Cyclic
 from gluonts.time_feature import (
     TimeFeature,
-    get_lags_for_frequency,
     time_features_from_frequency_str,
 )
 from gluonts.torch.distributions import DistributionOutput, StudentTOutput
@@ -140,7 +139,9 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         Finite, non-negative training weights by node, with at least one
         positive weight. These do not change the joint log probability.
     lags_seq
-        List of 1-indexed lag indices.
+        Optional additional history at 1-based offsets from the prediction
+        step, e.g. [12, 24] for monthly seasonality. The previous observation
+        is always the token input. By default no extra lags are stacked.
     time_features
         List of time features to use.
     num_feat_dynamic_real
@@ -181,7 +182,10 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
     validation_sampler
         Controls sampling of windows during validation.
     lead_time
-        Lead time before prediction window starts (default: ``0``).
+        Number of steps skipped between the end of the context window and the
+        start of the prediction window (default: ``0``). As in ``DeepAR``,
+        the transition into the first forecast step spans ``lead_time + 1``
+        steps.
     """
 
     @validated()
@@ -280,11 +284,7 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         self.structural_num_layers = structural_num_layers
         self.structural_dropout = structural_dropout
         self.node_loss_weights = resolve_loss_weights(dag, node_loss_weights)
-        self.lags_seq = (
-            lags_seq
-            if lags_seq is not None
-            else get_lags_for_frequency(freq_str=freq)
-        )
+        self.lags_seq = lags_seq
         self.time_features = (
             time_features
             if time_features is not None

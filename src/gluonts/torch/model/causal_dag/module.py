@@ -28,7 +28,6 @@ import torch.nn as nn
 
 from gluonts.core.component import validated
 from gluonts.model import Input, InputSpec
-from gluonts.time_feature import get_lags_for_frequency
 from gluonts.torch.distributions import DistributionOutput, StudentTOutput
 from gluonts.torch.modules.feature import FeatureEmbedder
 from gluonts.torch.scaler import MeanScaler, NOPScaler, Scaler, StdScaler
@@ -177,7 +176,7 @@ class CausalDAGModel(nn.Module):
     Parameters
     ----------
     freq
-        Frequency string of the time series (used for default lags).
+        Frequency string of the time series. Seasonal offsets are opt-in.
     context_length
         Number of past time steps used as context.
     prediction_length
@@ -237,7 +236,9 @@ class CausalDAGModel(nn.Module):
         Finite, non-negative training weights by node, with at least one
         positive weight. These do not change the joint log probability.
     lags_seq
-        List of 1-indexed lag indices (e.g., ``[1, 2, 24]``).
+        Optional additional history at 1-based offsets from the prediction
+        step, e.g. [12, 24] for monthly seasonality. The previous observation
+        is always the token input. By default no extra lags are stacked.
     num_parallel_samples
         Default number of Monte Carlo sample paths to draw in ``forward``.
     use_inverse_cdf
@@ -368,18 +369,13 @@ class CausalDAGModel(nn.Module):
             persistent=False,
         )
 
-        # Lags (convert 1-indexed lags to 0-indexed shifted lags for lagged_sequence_values)
-        raw_lags = (
-            lags_seq
-            if lags_seq is not None
-            else get_lags_for_frequency(freq_str=freq)
-        )
-        if not raw_lags or any(l < 1 for l in raw_lags):
-            raise ValueError(
-                f"`lags_seq` must be a non-empty list of positive integers, "
-                f"got {raw_lags}."
-            )
-        self.lags_seq = [l - 1 for l in raw_lags]
+        # The shifted sequence already supplies the previous observation.
+        # Optional features are indexed relative to that sequence.
+        if any(lag < 1 for lag in lags_seq or []):
+            raise ValueError("Lag indices must be positive.")
+        self.lags_seq = [0] + [
+            lag - 1 for lag in dict.fromkeys(lags_seq or []) if lag > 1
+        ]
 
         # Static categorical embedder
         self.embedding_dimension = (
@@ -659,11 +655,15 @@ class CausalDAGModel(nn.Module):
         else:
             seq_input = scaled_context
 
-        prior_input = (past_target[:, : -self.context_length, :] - loc) / scale
-
-        lags = lagged_sequence_values(
-            self.lags_seq, prior_input, seq_input, dim=1
-        )
+        if len(self.lags_seq) == 1:
+            lags = seq_input.unsqueeze(-1)
+        else:
+            prior_input = (
+                past_target[:, : -self.context_length, :] - loc
+            ) / scale
+            lags = lagged_sequence_values(
+                self.lags_seq, prior_input, seq_input, dim=1
+            )
 
         time_feat = torch.cat(
             (
@@ -749,7 +749,9 @@ class CausalDAGModel(nn.Module):
         )
         # Historical lag values are shared too. Keep only generated
         # steps per sample instead of concatenating the full past each time.
-        history = (past_target - loc) / scale
+        history = (
+            (past_target - loc) / scale if len(self.lags_seq) > 1 else None
+        )
         generated: List[torch.Tensor] = []
 
         repeated_interventions = (
@@ -763,17 +765,20 @@ class CausalDAGModel(nn.Module):
 
         for k in range(self.prediction_length):
             if k > 0:
-                step_lags = torch.stack(
-                    [
-                        generated[k - 1 - lag]
-                        if lag < k
-                        else history[:, k - 1 - lag].repeat_interleave(
-                            num_parallel_samples, 0
-                        )
-                        for lag in self.lags_seq
-                    ],
-                    dim=-1,
-                ).unsqueeze(1)
+                if history is None:
+                    step_lags = generated[-1][:, None, :, None]
+                else:
+                    step_lags = torch.stack(
+                        [
+                            generated[k - 1 - lag]
+                            if lag < k
+                            else history[:, k - 1 - lag].repeat_interleave(
+                                num_parallel_samples, 0
+                            )
+                            for lag in self.lags_seq
+                        ],
+                        dim=-1,
+                    ).unsqueeze(1)
                 h_k, repeated_cache = self._run_transformer(
                     lags=step_lags,
                     time_feat=repeated_time_feat[:, k : k + 1, :],
@@ -945,18 +950,22 @@ class CausalDAGModel(nn.Module):
         # step of a lag parent. Missing values also start a new trajectory.
         if future_interventions is None:
             future_interventions = torch.full_like(future_target, float("nan"))
+        intervened = ~torch.isnan(future_interventions)
         affected = (obs <= 0) | (
-            ~torch.isnan(future_interventions)
-            & (future_interventions != future_target)
+            intervened & (future_interventions != future_target)
         )
         history = torch.zeros_like(affected[:, 0])
         for k in range(self.prediction_length):
             current = affected[:, k]
             for j in self.dag.topological_order:
+                parent_affected = torch.zeros_like(current[:, j])
                 for parent in self.dag.lag_parents(j):
-                    current[:, j] |= history[:, parent]
+                    parent_affected |= history[:, parent]
                 for parent in self.dag.parents(j):
-                    current[:, j] |= current[:, parent]
+                    parent_affected |= current[:, parent]
+                # Pearl's do() cuts incoming edges, so clamping a node to its
+                # factual value screens off its descendants from upstream changes.
+                current[:, j] |= parent_affected & ~intervened[:, k, j]
             history |= current
         future_interventions = torch.where(
             affected, future_interventions, future_target

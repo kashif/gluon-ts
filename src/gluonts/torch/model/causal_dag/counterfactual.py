@@ -14,7 +14,7 @@
 from typing import Tuple
 
 import numpy as np
-from scipy import stats as scipy_stats
+from scipy import special, stats as scipy_stats
 import torch
 from torch.distributions import (
     Bernoulli,
@@ -89,12 +89,30 @@ def _base_icdf(base_dist: Distribution, u: torch.Tensor) -> torch.Tensor:
     is not natively implemented.
     """
     u_safe = _open_unit(u)
-    # Torch uses erfinv(2*u-1) for these heads. Protect the subtraction
-    # from rounding to -1, even for an exactly zero uniform draw.
+    # These inverse CDFs form 2*u-1, which can round to -1.
     if isinstance(
         base_dist, (torch.distributions.Normal, torch.distributions.Laplace)
     ):
         u_safe = u_safe.clamp_min(torch.finfo(u.dtype).eps / 2)
+
+    if isinstance(base_dist, torch.distributions.StudentT):
+        # _open_unit maps underflow to tiny. Only for that sentinel use
+        # the reflection of the largest representable probability below 1.
+        info = torch.finfo(u.dtype)
+        prob = _to_numpy(u_safe)
+        prob = np.where(prob == info.tiny, info.eps / 2, prob)
+        df, prob = np.broadcast_arrays(_to_numpy(base_dist.df), prob)
+        # stdtrit can overflow or lose accuracy deep in the lower tail.
+        # Invert 2u = I_z(df/2, 1/2), where z = df / (df + q**2).
+        tail = prob < np.finfo(float).eps / 2
+        q = np.empty(prob.shape, dtype=float)
+        special.stdtrit(df, prob, out=q, where=~tail)
+        if tail.any():
+            nu = df[tail].astype(float)
+            z = special.betaincinv(nu / 2, 0.5, 2 * prob[tail].astype(float))
+            q[tail] = -np.sqrt(nu * (1 - z) / z)
+        quantile = torch.as_tensor(q, device=u.device, dtype=u.dtype)
+        return base_dist.loc + base_dist.scale * quantile
 
     if isinstance(base_dist, Gamma):
         res = scipy_stats.gamma.ppf(

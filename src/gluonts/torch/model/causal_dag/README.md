@@ -74,7 +74,7 @@ $$
      (autoregressive)  │   Causal Self-Attention + RoPE + FFN  │
                        └───────────────────────────────────────┘
                                          ▲
-                [scaled lags X_{t-L}, log_loc, log_scale, time_feat, static_feat]
+                [scaled inputs X_{t-L}, log_loc, log_scale, time_feat, static_feat]
                 (one stream per distinct lag-parent set when lag_edges is set)
 ```
 
@@ -104,7 +104,7 @@ independent of training weights and any beta weighting on the output heads.
 The user supplies the graph. Without `lag_edges`, every node can use every
 node's history. With `lag_edges`, list the permitted source–destination
 pairs, including self-history where needed. The same graph applies across
-the configured lags.
+all input offsets and historical tokens.
 
 Causal interpretation requires a valid graph, adequate adjustment for
 confounding, support for the intervention and stable mechanisms at nodes
@@ -213,7 +213,6 @@ estimator = CausalDAGEstimator(
     freq="1h",
     prediction_length=12,
     context_length=24,
-    lags_seq=[1, 2, 3],
     dag=dag,
     d_model=64,
     nhead=4,
@@ -263,6 +262,48 @@ cf_forecasts = list(
 The two price forecasts above use independent draws. The example scripts pair draws for effect estimation as described below.
 
 For datasets with separate 1D fields (e.g., `"control"` and `"target"` keys), use `StackCausalFields(fields=["control", "target"])` together with `CausalDAG.control_target()`.
+
+---
+
+## Context and seasonal inputs
+
+The default Transformer reads the context one observation at a time.
+To predict step $t$, the latest token contains values from step $t-1$.
+Attention can read earlier tokens in the window. Omitting `lags_seq`,
+passing `[]`, or passing `[1]` all use this direct input. The estimator
+still uses `freq` to select calendar features.
+
+For monthly observations and a six-month context, `lags_seq=[12]` also
+supplies the value from a year before each prediction step. The loader
+requests 17 observations to form six tokens. A short window can therefore
+use annual information without attending over the full year.
+
+To reproduce PyTorch DeepAR's frequency-based selection, use the shared
+GluonTS helper and pass its output to the estimator.
+
+```python
+from gluonts.time_feature import get_lags_for_frequency
+
+freq = "1h"
+estimator = CausalDAGEstimator(
+    freq=freq,
+    prediction_length=12,
+    context_length=24,
+    dag=dag,
+    lags_seq=get_lags_for_frequency(freq),
+)
+```
+
+The helper includes nearby steps and seasonal offsets even when they fall
+inside the context. For hourly data, the largest default offset is 721.
+A 24-step context then requests 744 rows. For a smaller input, try
+`lags_seq=[24, 168]` for daily and weekly cycles. Compare choices on
+validation windows. The model always includes the previous observation and
+deduplicates extra offsets. The graph's `lag_edges` separately restrict
+which variables can supply this historical information.
+
+When loading weights trained with the former frequency-based default,
+pass the original frequency offsets explicitly to match the input width.
 
 ---
 
