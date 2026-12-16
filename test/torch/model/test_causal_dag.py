@@ -764,7 +764,7 @@ def test_simpsons_paradox_vs_conditional_deepar(tmp_path):
         batch_size=32,
         num_batches_per_epoch=25,
         num_parallel_samples=60,
-        trainer_kwargs=trainer_options(tmp_path, epochs=30),
+        trainer_kwargs=trainer_options(tmp_path, epochs=45),
     )
     causal_pred = causal.train(mv_train)
 

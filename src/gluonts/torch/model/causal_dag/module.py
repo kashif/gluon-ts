@@ -841,6 +841,35 @@ class CausalDAGModel(nn.Module):
             -1, num_parallel_samples, self.prediction_length, self.num_nodes
         )
 
+    def affected_mask(
+        self,
+        future_target: torch.Tensor,
+        future_interventions: torch.Tensor,
+        future_observed_values: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Propagate missing entries and changed clamps through the DAG."""
+        missing = torch.isnan(future_target)
+        if future_observed_values is not None:
+            missing |= future_observed_values <= 0
+        intervened = ~torch.isnan(future_interventions)
+        affected = missing | (
+            intervened & (future_interventions != future_target)
+        )
+        history = torch.zeros_like(affected[:, 0])
+        for k in range(self.prediction_length):
+            current = affected[:, k]
+            for j in self.dag.topological_order:
+                parent_affected = torch.zeros_like(current[:, j])
+                for parent in self.dag.lag_parents(j):
+                    parent_affected |= history[:, parent]
+                for parent in self.dag.parents(j):
+                    parent_affected |= current[:, parent]
+                # Pearl's do() cuts incoming edges, so clamping a node to its
+                # factual value screens off its descendants from upstream changes.
+                current[:, j] |= parent_affected & ~intervened[:, k, j]
+            history |= current
+        return affected
+
     @torch.no_grad()
     def counterfactual(
         self,
@@ -950,23 +979,9 @@ class CausalDAGModel(nn.Module):
         # step of a lag parent. Missing values also start a new trajectory.
         if future_interventions is None:
             future_interventions = torch.full_like(future_target, float("nan"))
-        intervened = ~torch.isnan(future_interventions)
-        affected = (obs <= 0) | (
-            intervened & (future_interventions != future_target)
+        affected = self.affected_mask(
+            future_target, future_interventions, obs
         )
-        history = torch.zeros_like(affected[:, 0])
-        for k in range(self.prediction_length):
-            current = affected[:, k]
-            for j in self.dag.topological_order:
-                parent_affected = torch.zeros_like(current[:, j])
-                for parent in self.dag.lag_parents(j):
-                    parent_affected |= history[:, parent]
-                for parent in self.dag.parents(j):
-                    parent_affected |= current[:, parent]
-                # Pearl's do() cuts incoming edges, so clamping a node to its
-                # factual value screens off its descendants from upstream changes.
-                current[:, j] |= parent_affected & ~intervened[:, k, j]
-            history |= current
         future_interventions = torch.where(
             affected, future_interventions, future_target
         )
