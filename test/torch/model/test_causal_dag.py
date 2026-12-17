@@ -75,7 +75,7 @@ def test_causal_dag_validation_and_topology():
         )
 
 
-def cache_transformer(use_rope, window):
+def cache_transformer(use_rope, window, positional_encoding=None):
     return CausalTransformer(
         input_size=5,
         d_model=16,
@@ -84,8 +84,42 @@ def cache_transformer(use_rope, window):
         dim_feedforward=32,
         dropout=0.4,
         use_rope=use_rope,
+        positional_encoding=positional_encoding,
         max_seq_len=window,
     ).eval()
+
+
+@pytest.mark.parametrize("mode", ["rope", "sinusoidal", "nope"])
+def test_positional_encoding_and_age(mode):
+    estimator = CausalDAGEstimator(
+        freq="1h",
+        prediction_length=3,
+        dag=CausalDAG.control_target(),
+        positional_encoding=mode,
+        time_features=[],
+    )
+    restored = load_json(dump_json(estimator))
+    transformer = restored.create_lightning_module().model.transformer
+    assert transformer.positional_encoding == mode
+    assert hasattr(transformer, "pos_emb") == (mode == "sinusoidal")
+    assert all(
+        layer.attn.use_rope == (mode == "rope") for layer in transformer.layers
+    )
+    entry = {
+        "start": pd.Period("2025-01-01", freq="h"),
+        "target": np.zeros((2, 10), dtype=np.float32),
+    }
+    data = next(
+        iter(restored.create_transformation().apply([entry], is_train=False))
+    )
+    np.testing.assert_allclose(
+        data["time_feat"][0], np.log10(2 + np.arange(13)), rtol=1e-6
+    )
+
+
+def test_invalid_positional_encoding():
+    with pytest.raises(ValueError, match="positional_encoding"):
+        cache_transformer(True, 32, "none")
 
 
 def reject_training_step(model, tokens, cache):
@@ -95,13 +129,15 @@ def reject_training_step(model, tokens, cache):
     model.eval()
 
 
-@pytest.mark.parametrize("use_rope", [True, False])
+@pytest.mark.parametrize(
+    "use_rope,mode", [(True, None), (False, None), (True, "nope")]
+)
 @pytest.mark.parametrize("window", [4, 32])
 def test_causal_transformer_kv_cache_and_causality(
-    use_rope: bool, window: int
+    use_rope: bool, mode, window: int
 ):
     torch.manual_seed(0)
-    transformer = cache_transformer(use_rope, window)
+    transformer = cache_transformer(use_rope, window, mode)
     x = torch.randn(3, 12, 5)
     full_out, _ = transformer(x, kv_cache=None)
 
@@ -1118,13 +1154,15 @@ def test_discrete_abduction_under_changed_probability():
     )
 
 
-@pytest.mark.parametrize("use_rope", [True, False])
+@pytest.mark.parametrize(
+    "use_rope,mode", [(True, None), (False, None), (True, "nope")]
+)
 @pytest.mark.parametrize("window", [3, 32])
 @torch.no_grad()
-def test_shared_cache_matches_independent_future_paths(use_rope, window):
+def test_shared_cache_matches_independent_future_paths(use_rope, mode, window):
     """Branch a factual pass into distinct futures without leaking its suffix."""
     torch.manual_seed(38)
-    model = cache_transformer(use_rope, window)
+    model = cache_transformer(use_rope, window, mode)
     batch, streams, samples, context, steps = 2, 3, 4, 7, 10
     factual = torch.randn(batch * streams, context + steps, 5)
     _, full_cache = model(factual)

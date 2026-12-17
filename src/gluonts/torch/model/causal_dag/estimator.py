@@ -55,6 +55,7 @@ from .transform import (
     INTERVENTIONS_FIELD,
     EnsureInterventions,
 )
+from .transformer import resolve_positional_encoding
 
 CORE_INPUT_NAMES = [
     "feat_static_cat",
@@ -82,7 +83,7 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
     (``CausalDAGModel``) over a ``K``-node ``CausalDAG``.
 
     Models an arbitrary temporal causal DAG over multivariate targets of
-    shape ``(K, T)`` with a pre-norm Causal Transformer (RoPE and KV-caching)
+    shape ``(K, T)`` with a pre-norm Causal Transformer (RoPE by default and KV-caching)
     and per-node probabilistic structural heads, supporting observational
     forecasting, Pearl's ``do()`` interventions, and Level-3 counterfactuals
     at inference time.
@@ -116,6 +117,10 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
     use_rope
         Whether to use Rotary Positional Embeddings instead of sinusoidal
         positional encodings (default: ``True``).
+    positional_encoding
+        Explicit mode: ``"rope"``, ``"sinusoidal"``, or ``"nope"`` (NoPE).
+        Overrides ``use_rope`` when supplied. NoPE keeps time features,
+        lagged inputs and the causal attention mask.
     rope_base
         Base wavelength for RoPE frequencies (default: ``10000.0``).
     max_seq_len
@@ -143,7 +148,9 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         step, e.g. [12, 24] for monthly seasonality. The previous observation
         is always the token input. By default no extra lags are stacked.
     time_features
-        List of time features to use.
+        Calendar features, inferred from the frequency by default. An
+        empty list disables calendar features. The log-scaled series age
+        is always included, even with NoPE.
     num_feat_dynamic_real
         Number of dynamic real features in the data.
     num_feat_static_cat
@@ -243,6 +250,7 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         validation_sampler: Optional[InstanceSampler] = None,
         lead_time: int = 0,
         use_inverse_cdf: bool = False,
+        positional_encoding: Optional[str] = None,
     ) -> None:
         if lead_time < 0:
             raise ValueError("lead_time must be non-negative")
@@ -268,7 +276,10 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
         self.dim_feedforward = dim_feedforward
         self.dropout = dropout
         self.activation = activation
-        self.use_rope = use_rope
+        self.positional_encoding = resolve_positional_encoding(
+            use_rope, positional_encoding
+        )
+        self.use_rope = self.positional_encoding == "rope"
         self.rope_base = rope_base
         self.max_seq_len = max_seq_len
         self.distr_outputs: List[DistributionOutput] = (
@@ -506,6 +517,7 @@ class CausalDAGEstimator(PyTorchLightningEstimator):
                 "dropout": self.dropout,
                 "activation": self.activation,
                 "use_rope": self.use_rope,
+                "positional_encoding": self.positional_encoding,
                 "rope_base": self.rope_base,
                 "max_seq_len": self.max_seq_len,
                 "distr_outputs": self.distr_outputs,

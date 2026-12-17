@@ -158,9 +158,8 @@ class CausalDAGModel(nn.Module):
     Models the joint distribution of ``K`` endogenous time-series variables
     with:
 
-    * A pre-norm decoder-only ``CausalTransformer`` with Rotary Positional
-      Embeddings (RoPE) (or optional sinusoidal positional encoding) and
-      KV-caching for fast autoregressive rollouts.
+    * A pre-norm decoder-only ``CausalTransformer`` with KV-caching and a
+      choice of rotary (default), sinusoidal or no positional encoding.
     * Per-node probabilistic distribution heads (e.g., ``StudentTOutput``,
       ``NormalOutput``, ``GammaOutput``, ``PoissonOutput``, etc.) evaluated in
       topological order of the contemporaneous DAG.
@@ -211,6 +210,10 @@ class CausalDAGModel(nn.Module):
     use_rope
         Whether to use Rotary Positional Embeddings instead of sinusoidal
         positional encodings (default: ``True``).
+    positional_encoding
+        Explicit mode: ``"rope"``, ``"sinusoidal"``, or ``"nope"`` (NoPE).
+        Overrides ``use_rope`` when supplied. NoPE keeps time features,
+        lagged inputs and the causal attention mask.
     rope_base
         Base wavelength for RoPE frequencies (default: ``10000.0``).
     max_seq_len
@@ -298,6 +301,7 @@ class CausalDAGModel(nn.Module):
             bool, List[bool], Dict[NodeRef, bool]
         ] = False,
         use_inverse_cdf: bool = False,
+        positional_encoding: Optional[str] = None,
     ) -> None:
         super().__init__()
         if context_length < 1:
@@ -418,6 +422,7 @@ class CausalDAGModel(nn.Module):
             dropout=dropout,
             activation=activation,
             use_rope=use_rope,
+            positional_encoding=positional_encoding,
             rope_base=rope_base,
             max_seq_len=max_seq_len,
         )

@@ -292,11 +292,22 @@ class _CausalTransformerBlock(nn.Module):
         return x, new_cache
 
 
+def resolve_positional_encoding(use_rope: bool, mode: Optional[str]) -> str:
+    """Preserve the original boolean API when no explicit mode is given."""
+    if mode is None:
+        return "rope" if use_rope else "sinusoidal"
+    if mode not in ("rope", "sinusoidal", "nope"):
+        raise ValueError(
+            "positional_encoding must be 'rope', 'sinusoidal', or 'nope'"
+        )
+    return mode
+
+
 class CausalTransformer(nn.Module):
     """
     Pre-norm decoder-only Causal Transformer with Rotary Positional Embeddings
-    (RoPE) (or optional sinusoidal positional encoding) and KV-caching for
-    fast autoregressive rollouts.
+    (RoPE) and KV-caching by default. Set positional_encoding to "nope"
+    for NoPE, or "sinusoidal" for absolute sinusoidal positions.
     """
 
     pos_emb: torch.Tensor
@@ -313,6 +324,7 @@ class CausalTransformer(nn.Module):
         use_rope: bool = True,
         rope_base: float = 10000.0,
         max_seq_len: int = 2048,
+        positional_encoding: Optional[str] = None,
     ) -> None:
         super().__init__()
         if max_seq_len < 1:
@@ -322,6 +334,10 @@ class CausalTransformer(nn.Module):
                 f"`d_model` ({d_model}) must be divisible by `nhead` ({nhead})."
             )
         head_dim = d_model // nhead
+        self.positional_encoding = resolve_positional_encoding(
+            use_rope, positional_encoding
+        )
+        use_rope = self.positional_encoding == "rope"
         if use_rope and head_dim % 2 != 0:
             raise ValueError(
                 f"RoPE requires even head_dim = d_model // nhead, "
@@ -350,7 +366,7 @@ class CausalTransformer(nn.Module):
         )
         self.final_norm = nn.LayerNorm(d_model)
 
-        if not use_rope:
+        if self.positional_encoding == "sinusoidal":
             pe = self._build_sinusoidal_pe(max_seq_len, d_model)
             self.register_buffer("pos_emb", pe, persistent=False)
 
@@ -377,7 +393,7 @@ class CausalTransformer(nn.Module):
         if kv_cache is not None:
             self._require_eval_for_cache()
         h = self.input_proj(x)
-        if not self.use_rope:
+        if self.positional_encoding == "sinusoidal":
             offset = _offset(kv_cache[0]) if kv_cache else 0
             seq_len = h.shape[1]
             if offset + seq_len > self.max_seq_len:
