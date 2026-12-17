@@ -77,6 +77,23 @@ class Output:
     def dtype(self, dtype: Type):
         self._dtype = dtype
 
+    @staticmethod
+    def _scaled_target(
+        target: torch.Tensor,
+        loc: Optional[torch.Tensor],
+        scale: Optional[torch.Tensor],
+    ) -> torch.Tensor:
+        """Use context statistics to score residuals in model units.
+
+        Undoing scaling on predictions before quantile loss would weight
+        each window's gradient by its scale (arXiv:2610.07324, Eq. 9).
+        """
+        if loc is not None:
+            target = target - loc
+        if scale is not None:
+            target = target / scale
+        return target
+
     def loss(
         self,
         target: torch.Tensor,

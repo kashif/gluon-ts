@@ -227,5 +227,6 @@ class ImplicitQuantileNetworkOutput(DistributionOutput):
         loc: Optional[torch.Tensor] = None,
         scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        distribution = self.distribution(distr_args, loc=loc, scale=scale)
-        return distribution.quantile_loss(target)
+        """Compute pinball loss in context-scaled units."""
+        target = self._scaled_target(target, loc, scale)
+        return self.distribution(distr_args).quantile_loss(target)

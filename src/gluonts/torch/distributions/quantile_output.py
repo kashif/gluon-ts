@@ -55,13 +55,9 @@ class QuantileOutput(Output):
         loc: Optional[torch.Tensor] = None,
         scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        """Compute twice the mean pinball loss in context-scaled units."""
         (quantile_preds,) = distr_args
-        if scale is not None:
-            quantile_preds = quantile_preds * scale.unsqueeze(-1)
-        if loc is not None:
-            quantile_preds = quantile_preds + loc.unsqueeze(-1)
-
-        target = target.unsqueeze(-1)
+        target = self._scaled_target(target, loc, scale).unsqueeze(-1)
         quantiles = torch.as_tensor(
             self.quantiles,
             device=quantile_preds.device,

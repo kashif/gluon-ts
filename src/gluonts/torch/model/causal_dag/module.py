@@ -1098,7 +1098,13 @@ class CausalDAGModel(nn.Module):
         future_only: bool = False,
         aggregate_by: Callable = torch.mean,
     ) -> torch.Tensor:
-        """Weighted training objective, excluding incomplete local families."""
+        """Weighted training objective, excluding incomplete local families.
+
+        Each output controls its loss space. For ordinary continuous NLL,
+        the context-only affine transform adds log(scale) to the loss but
+        leaves parameter gradients unchanged. Keep discrete observations
+        on their original support and preserve explicit beta weighting.
+        """
         return self._score(
             feat_static_cat,
             feat_static_real,
