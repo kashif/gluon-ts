@@ -214,3 +214,37 @@ def test_stdscaler_no_overflow_large_values():
     assert torch.all(
         torch.isfinite(scaled)
     ), "scaled output must be finite for large-valued inputs"
+
+
+@pytest.mark.skipif(
+    not torch.backends.mps.is_available(), reason="requires MPS"
+)
+@pytest.mark.parametrize("keepdim", [True, False])
+def test_stdscaler_mps_matches_cpu(keepdim):
+    data = torch.tensor(
+        [
+            [1e20, -1e20, 0.0],
+            [3.0, 3.0, 1e20],
+            [1.0, 2.0, 3.0],
+            [2.0, 3.0, 4.0],
+        ]
+    )
+    weights = torch.tensor(
+        [[1, 1, 1], [1, 1, 0], [0, 0, 0], [1, 1, 1]]
+    ).float()
+    standardize = scaler.StdScaler(keepdim=keepdim)
+    expected = standardize(data, weights)
+    actual = standardize(data.to("mps"), weights.to("mps"))
+    for result, reference in zip(actual, expected):
+        torch.testing.assert_close(result.cpu(), reference)
+
+
+def test_stdscaler_broadcasts_before_squeezing():
+    data = torch.arange(24, dtype=torch.float32).reshape(2, 3, 4)
+    scaled, loc, scale = scaler.StdScaler(dim=1)(data, torch.ones_like(data))
+    assert loc.shape == scale.shape == (2, 4)
+    torch.testing.assert_close(loc, data.mean(1))
+    torch.testing.assert_close(
+        scale, (data.var(1, unbiased=False) + 1e-5).sqrt()
+    )
+    torch.testing.assert_close(scaled * scale[:, None] + loc[:, None], data)

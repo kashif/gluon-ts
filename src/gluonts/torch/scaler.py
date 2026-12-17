@@ -164,19 +164,33 @@ class StdScaler(Scaler):
             data.shape == weights.shape
         ), "data and weights must have same shape"
         with torch.no_grad():
-            denominator = weights.sum(self.dim, keepdim=self.keepdim)
-            denominator = denominator.clamp_min(1.0)
-            loc = (data * weights).sum(
-                self.dim, keepdim=self.keepdim
-            ) / denominator
+            # Retain the reduced axis until the data have been normalized.
+            denominator = weights.sum(self.dim, keepdim=True).clamp_min(1.0)
+            loc = (data * weights).sum(self.dim, keepdim=True) / denominator
 
-            # Cast to float64 before squaring so that large values (e.g. ~1e20)
-            # don't overflow float32 during the variance computation.
-            # float32 saturates at ~3.4e38, so (x - mean)^2 overflows for
-            # |x - mean| > ~1.8e19. Taking sqrt in float64 first gives a
-            # finite std that fits back into float32.
-            variance = ((data.double() - loc.double()).pow(2) * weights).sum(
-                self.dim, keepdim=self.keepdim
-            ) / denominator
-            scale = torch.sqrt(variance + self.minimum_scale).to(data.dtype)
-            return (data - loc) / scale, loc, scale
+            if data.device.type == "mps":
+                # MPS has no float64. Bound observed deviations before
+                # squaring, then restore their units after taking the root.
+                delta = data.float() - loc.float()
+                observed = torch.where(weights > 0, delta, 0.0)
+                peak = observed.abs().amax(self.dim, keepdim=True).clamp_min(1)
+                variance = ((observed / peak).square() * weights).sum(
+                    self.dim, keepdim=True
+                ) / denominator
+                scale = peak * torch.sqrt(
+                    variance + self.minimum_scale / peak / peak
+                )
+            else:
+                # Square in float64 to avoid float32 overflow near 1e20.
+                delta = data.double() - loc.double()
+                variance = (delta.square() * weights).sum(
+                    self.dim, keepdim=True
+                ) / denominator
+                scale = torch.sqrt(variance + self.minimum_scale)
+
+            scale = scale.to(data.dtype)
+            scaled = (data - loc) / scale
+            if not self.keepdim:
+                loc = loc.squeeze(self.dim)
+                scale = scale.squeeze(self.dim)
+            return scaled, loc, scale
