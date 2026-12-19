@@ -1411,3 +1411,25 @@ def test_lead_time_aligns_validation_and_counterfactual_horizons():
         np.broadcast_to([4, 5, 6], forecast.samples.shape[:2]),
     )
     np.testing.assert_array_equal(forecast.samples[:, 0, 0], 12)
+
+
+def test_binary_tail_loss_and_gradient():
+    logits = torch.tensor([-24.0, 24.0], requires_grad=True)
+    loss = BernoulliOutput().loss(torch.tensor([0.0, 1.0]), (logits,))
+    loss.sum().backward()
+    tail = torch.tensor([-24.0, -24.0], dtype=torch.float64)
+    torch.testing.assert_close(
+        loss, torch.log1p(tail.exp()).float(), atol=0, rtol=1e-6
+    )
+    expected = torch.sigmoid(tail).float() * torch.tensor([1.0, -1.0])
+    torch.testing.assert_close(logits.grad, expected, atol=0, rtol=1e-6)
+
+
+def test_binary_rare_event_replay():
+    dist = BernoulliOutput().distribution((torch.tensor([[24., -24.]]),))
+    observed = torch.tensor([[0., 1.]])
+    noise = abduct_noise(dist, observed, torch.ones_like(observed))
+    assert noise[0, 0] <= torch.sigmoid(torch.tensor(-24.0)).double()
+    torch.testing.assert_close(
+        predict_from_noise(dist, noise).float(), observed
+    )

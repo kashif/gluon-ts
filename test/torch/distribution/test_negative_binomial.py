@@ -16,7 +16,10 @@ import pytest
 import numpy as np
 import torch
 
-from gluonts.torch.distributions.negative_binomial import NegativeBinomial
+from gluonts.torch.distributions.negative_binomial import (
+    NegativeBinomial,
+    NegativeBinomialOutput,
+)
 
 
 @pytest.mark.parametrize("probs", [0.05, 0.5, 0.8])
@@ -59,3 +62,33 @@ def test_custom_neg_bin_icdf(total_count, probs, value):
     scipy_icdf = scipy_dist.ppf(np.asarray(value))
 
     assert np.allclose(torch_icdf, scipy_icdf)
+
+
+def test_large_logits_geometric_quantile():
+    # With one success, the quantile has a closed form.
+    logits = torch.tensor([20.0, 26.724], dtype=torch.float32)
+    dist = NegativeBinomial(total_count=1, logits=logits)
+    assert torch.all(dist.probs == 1)
+    u = torch.tensor([0.5, 0.328], dtype=torch.float64)
+    expected = torch.ceil(
+        -torch.log1p(-u) / torch.log1p(torch.exp(-logits.double()))
+    ) - 1
+    actual = dist.icdf(u)
+    torch.testing.assert_close(actual, expected, rtol=1e-8, atol=1)
+    torch.testing.assert_close(dist.cdf(actual), u, rtol=1e-7, atol=1e-8)
+
+
+def test_zero_probability_remains_degenerate():
+    dist = NegativeBinomial(total_count=10, probs=torch.tensor(0.0))
+    assert dist.cdf(torch.tensor(0.0)).item() == 1.0
+
+
+def test_scaling_does_not_modify_negative_binomial_logits():
+    output = NegativeBinomialOutput()
+    logits = torch.zeros(1, requires_grad=True)
+    args = (torch.ones(1), logits)
+    scale = torch.tensor([3.0])
+    for _ in range(2):
+        dist = output.distribution(args, scale=scale)
+        torch.testing.assert_close(dist.mean, scale)
+    torch.testing.assert_close(logits, torch.zeros_like(logits))

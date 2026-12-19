@@ -214,9 +214,19 @@ class PoissonOutput(DistributionOutput):
         return ()
 
 
+class _Bernoulli(Bernoulli):
+    def log_prob(self, value):
+        if self._validate_args:
+            self._validate_sample(value)
+        # Evaluate both tails directly. Subtracting the logit from a
+        # softplus, or one from a sigmoid, loses small losses or gradients.
+        z = self.logits
+        return value * F.logsigmoid(z) + (1 - value) * F.logsigmoid(-z)
+
+
 class BernoulliOutput(DistributionOutput):
     args_dim: Dict[str, int] = {"logits": 1}
-    distr_cls: type = Bernoulli
+    distr_cls: type = _Bernoulli
 
     @classmethod
     def domain_map(cls, logits: torch.Tensor):  # type: ignore

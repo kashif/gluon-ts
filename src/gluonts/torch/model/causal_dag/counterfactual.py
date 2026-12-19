@@ -51,6 +51,13 @@ def _is_discrete(base_dist: Distribution) -> bool:
     return isinstance(base_dist, (Bernoulli, Poisson, TorchNegativeBinomial))
 
 
+def _bernoulli_zero(dist: Bernoulli, dtype: torch.dtype) -> torch.Tensor:
+    # Converting a rounded probability to double cannot recover the tail.
+    if dist._param is dist.logits:
+        return torch.sigmoid(-dist.logits.to(dtype))
+    return 1.0 - dist.probs.to(dtype)
+
+
 def _to_numpy(t: torch.Tensor) -> np.ndarray:
     return t.detach().cpu().numpy()
 
@@ -137,8 +144,8 @@ def _base_icdf(base_dist: Distribution, u: torch.Tensor) -> torch.Tensor:
         return torch.as_tensor(res, device=u.device, dtype=u.dtype)
 
     if isinstance(base_dist, Bernoulli):
-        probs = base_dist.probs
-        return (u_safe > (1.0 - probs.to(u.dtype))).to(dtype=u.dtype)
+        p0 = _bernoulli_zero(base_dist, u.dtype)
+        return (u_safe > p0).to(dtype=u.dtype)
 
     try:
         return base_dist.icdf(u_safe)
@@ -184,7 +191,7 @@ def abduct_noise(
             torch.float32 if base_val.device.type == "mps" else torch.float64
         )
         if isinstance(base_dist, Bernoulli):
-            p0 = 1.0 - base_dist.probs.to(dtype)
+            p0 = _bernoulli_zero(base_dist, dtype)
             low = torch.where(base_val > 0.5, p0, 0.0)
             high = torch.where(base_val > 0.5, 1.0, p0)
         else:
